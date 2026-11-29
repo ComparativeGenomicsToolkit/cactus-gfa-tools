@@ -5,7 +5,7 @@ BASH_TAP_ROOT=./bash-tap
 
 PATH=../bin:$PATH
 
-plan tests 16
+plan tests 18
 
 # one line per call: query q_start q_end strand t_start t_end mapq cigar [record-block-length]
 # (query length 1000000, target T of length 1000, matches and block length counted from the cigar)
@@ -116,5 +116,19 @@ is "$(grep -c warning o2o.err)" 0 "but not on the reference's lines"
 
 cat o2o.paf | paf-one-to-one - $O > /dev/null 2> o2o.err
 is $? 1 "standard input is refused"
+
+# a margin of 0: the best line keeps the stretch and every other loses it, and of two equally good lines the first stays
+paf_line "id=S1|c1" 0 100 + 100 200 60 100= > o2o.paf
+paf_line "id=S1|c2" 500 650 + 150 300 60 49=1X100= >> o2o.paf
+paf_line "id=S2|c1" 0 100 + 100 200 60 100= >> o2o.paf
+paf_line "id=S2|c2" 500 650 + 150 300 60 150= >> o2o.paf
+paf-one-to-one o2o.paf $O -g 0 > o2o.out 2> o2o.err
+is $? 0 "runs with a margin of 0"
+paf_line "id=S1|c1" 0 100 + 100 200 60 100= > o2o.expect
+paf_line "id=S1|c2" 550 650 + 200 300 60 100= >> o2o.expect
+paf_line "id=S2|c1" 0 100 + 100 200 60 100= >> o2o.expect
+paf_line "id=S2|c2" 550 650 + 200 300 60 100= >> o2o.expect
+diff o2o.out o2o.expect
+is $? 0 "with a margin of 0 exactly one line keeps each stretch"
 
 rm -f o2o.paf o2o.out o2o.err o2o.log o2o.expect

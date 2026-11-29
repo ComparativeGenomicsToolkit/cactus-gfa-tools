@@ -275,6 +275,7 @@ static void help(char** argv) {
          << endl
          << "options: " << endl
          << "    -g, --margin F               Keep every line whose mismatch rate is less than this above the best [0.01]" << endl
+         << "                                 (the best line is always kept, so 0 keeps exactly one line per stretch)" << endl
          << "    -r, --ref NAME               Never cut the lines of queries NAME|* or id=NAME|* (may be repeated)" << endl
          << "    -t, --target-prefix PREFIX   Only lines whose target name starts with PREFIX take part" << endl
          << "    -q, --min-mapq N             Only lines with MAPQ >= N take part [0]" << endl
@@ -652,7 +653,8 @@ int main(int argc, char** argv) {
                     contested_bp += q - p;
                     bool all_kept = true;
                     for (size_t k = 0; k < active.size(); ++k) {
-                        if (!(rates[k].first < best + P.margin)) {
+                        // the best line always keeps the stretch, so a margin of 0 leaves exactly one line there
+                        if (active[k] != keeper && !(rates[k].first < best + P.margin)) {
                             all_kept = false;
                             trims.push_back({active[k], keeper, p, q, rates[k].first, best, rates[k].second});
                             src_bp[rates[k].second] += q - p;
