@@ -44,7 +44,7 @@ using namespace std;
 static const char* PROG = "paf-one-to-one";
 
 struct Params {
-    double margin = 0.01;
+    double margin = 0.005;
     int64_t pad = 25000;
     int64_t min_aligned = 5000;
     int64_t window = 50000;
@@ -274,7 +274,7 @@ static void help(char** argv) {
          << "of the whole record.  The input is read twice, so it must be a file." << endl
          << endl
          << "options: " << endl
-         << "    -g, --margin F               Keep every line whose mismatch rate is less than this above the best [0.01]" << endl
+         << "    -g, --margin F               Keep every line whose mismatch rate is less than this above the best [0.005]" << endl
          << "                                 (the best line is always kept, so 0 keeps exactly one line per stretch)" << endl
          << "    -r, --ref NAME               Never cut the lines of queries NAME|* or id=NAME|* (may be repeated)" << endl
          << "    -t, --target-prefix PREFIX   Only lines whose target name starts with PREFIX take part" << endl

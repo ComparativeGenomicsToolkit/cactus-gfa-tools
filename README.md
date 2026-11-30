@@ -122,7 +122,7 @@ same for the *target*, one haplotype at a time: a haplotype (a query name up to 
 
 Wherever two or more lines of one haplotype cover the same position of the same target:
 
-* the lines whose local mismatch rate there (`X / (= + X)`) is less than `--margin` (0.01) above the best one's are
+* the lines whose local mismatch rate there (`X / (= + X)`) is less than `--margin` (0.005) above the best one's are
   kept, so two copies about as close to the target as each other both stay.  The best line is always kept, so
   `--margin 0` leaves exactly one line on each stretch;
 * the stretch is cut out of the others, exactly, by CIGAR.  The rest of each line is kept, with its coordinates and

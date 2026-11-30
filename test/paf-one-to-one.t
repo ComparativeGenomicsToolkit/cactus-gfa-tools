@@ -66,14 +66,14 @@ paf_line "id=S1|c2" 650 700 + 250 300 60 50= >> o2o.expect
 diff o2o.out o2o.expect
 is $? 0 "a line cut in its middle comes out as two"
 
-# a real duplication: both copies about as close to the target as each other (0.5% apart; a line
+# a real duplication: both copies about as close to the target as each other (0.25% apart; a line
 # is cut when its rate is the margin or more above the best)
-paf_line "id=S1|c1" 0 200 + 100 300 60 200= > o2o.paf
-paf_line "id=S1|c2" 500 700 + 100 300 60 100=1X99= >> o2o.paf
+paf_line "id=S1|c1" 0 400 + 100 500 60 400= > o2o.paf
+paf_line "id=S1|c2" 500 900 + 100 500 60 200=1X199= >> o2o.paf
 paf-one-to-one o2o.paf $O > o2o.out 2> o2o.err
 diff o2o.out o2o.paf
 is $? 0 "two copies within the margin are both kept"
-paf-one-to-one o2o.paf $O -g 0.005 > o2o.out 2> o2o.err
+paf-one-to-one o2o.paf $O -g 0.0025 > o2o.out 2> o2o.err
 is "$(cat o2o.out | wc -l)" 1 "and not when the margin is the difference between them"
 
 # other haplotypes, and other targets, are none of a line's business
