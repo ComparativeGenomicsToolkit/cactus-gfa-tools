@@ -1,5 +1,5 @@
 /*
- * paf-one-to-one: make a PAF one-to-one in target space, haplotype by haplotype.
+ * paf-unalign: make a PAF one-to-one in target space, haplotype by haplotype.
  *
  * gaffilter resolves two alignments that claim the same stretch of a *query*.  This is the other
  * direction: two stretches of one haplotype that are aligned to the same stretch of a *target*.
@@ -41,7 +41,7 @@
 
 using namespace std;
 
-static const char* PROG = "paf-one-to-one";
+static const char* PROG = "paf-unalign";
 
 struct Params {
     double margin = 0.005;

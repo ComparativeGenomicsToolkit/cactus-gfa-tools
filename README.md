@@ -26,7 +26,7 @@ make test
 * [gaf2paf](#gaf2paf)
 * [gaf2unstable](#gaf2unstable)
 * [gaffilter](#gaffilter)
-* [paf-one-to-one](#paf-one-to-one)
+* [paf-unalign](#paf-unalign)
 * [paf2lastz](#paf2lastz)
 * [mzgaf2paf](#mzgaf2paf)
 * [rgfa-split](#rgfa-split)
@@ -114,9 +114,9 @@ haplotypes as one.  That only costs recovered sequence, never sequence the stock
 `-x` replaces the trim mode (`-t`, with `-e`, `-g`, `-l`, `-Q` and `-R`), which cut the whole contested
 span, widened, out of every record that lost an overlap.  Those options are no longer accepted.
 
-### paf-one-to-one
+### paf-unalign
 
-[gaffilter](#gaffilter) resolves alignments that claim the same stretch of a *query*.  `paf-one-to-one` does the
+[gaffilter](#gaffilter) resolves alignments that claim the same stretch of a *query*.  `paf-unalign` does the
 same for the *target*, one haplotype at a time: a haplotype (a query name up to its first `|`, so the event name of
 `id=EVENT|CONTIG`) should not be aligned to one stretch of a target twice, unless it really has two copies of it.
 
@@ -143,7 +143,7 @@ best rate and the line that had it.
 The input is read twice, so it must be a file.  Lines come out in input order.
 
 ```
-paf-one-to-one graphmap.paf -r CHM13 -t 'id=_MINIGRAPH_|' -l cut.tsv > one-to-one.paf
+paf-unalign graphmap.paf -r CHM13 -t 'id=_MINIGRAPH_|' -l cut.tsv > one-to-one.paf
 ```
 
 ### paf2lastz

@@ -44,7 +44,7 @@ CXXFLAGS := -O3 -Werror=return-type -std=c++14 -ggdb -g -MMD -MP $(PARALLEL_FLAG
 LIB_FLAGS = $(LIBS)
 INC_FLAGS = -I$(CWD)
 
-all: mzgaf2paf gaf2paf pafcoverage rgfa-split paf2lastz rgfa2paf pafmask paf2stable gaf2unstable gaffilter rgfa-zip paf-one-to-one
+all: mzgaf2paf gaf2paf pafcoverage rgfa-split paf2lastz rgfa2paf pafmask paf2stable gaf2unstable gaffilter rgfa-zip paf-unalign
 
 mzgaf2paf: mzgaf2paf.o mzgaf2paf_main.o
 	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -o mzgaf2paf mzgaf2paf_main.o mzgaf2paf.o $(LIB_FLAGS)
@@ -118,8 +118,8 @@ gaf2unstable: gaf2unstable_main.o rgfa-split.o pafcoverage.o
 gaffilter: gaffilter_main.o gafkluge.hpp paf.hpp IntervalTree.h
 	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -o gaffilter gaffilter_main.cpp $(INC_FLAGS) $(LIB_FLAGS)
 
-paf-one-to-one: paf-one-to-one_main.cpp pafcoverage.hpp
-	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -o paf-one-to-one paf-one-to-one_main.cpp $(INC_FLAGS) $(LIB_FLAGS)
+paf-unalign: paf-unalign_main.cpp pafcoverage.hpp
+	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -o paf-unalign paf-unalign_main.cpp $(INC_FLAGS) $(LIB_FLAGS)
 
 # rgfa-zip: its objects build warning-clean with -Wall -Wextra.
 ZIP_OBJS = rgfa-zip_main.o zip_graph.o zip_site.o zip_report.o zip_align.o zip_edit.o zip_alt.o zip_gaf.o
@@ -134,7 +134,7 @@ $(ZIP_OBJS): %.o: %.cpp
 -include $(ZIP_OBJS:.o=.d)
 
 test : all paf2lastz_test pafmask_test
-	cd test && prove -v test.t && prove -v gaf2paf.t && prove -v gaffilter.t && prove -v rgfa-zip.t && prove -v paf-one-to-one.t
+	cd test && prove -v test.t && prove -v gaf2paf.t && prove -v gaffilter.t && prove -v rgfa-zip.t && prove -v paf-unalign.t
 
 paf2lastz_test: mapqTest scoreTest
 	rm -f test/paf2lastz/out_mapq test/paf2lastz/out_score
@@ -155,4 +155,4 @@ pafmask_test:
 clean:
 	rm -rf mzgaf2paf main.o mzgaf2paf.o pafcoverage pafcoverage.o pafcoverage_main.o rgfa-split rgfa-split.o rgfa-split_main.o paf2lastz paf2lastz_main.o paf2lastz.o pafmask pafmask_main.o gaf2paf gaf2unstable gaffilter
 	rm -f rgfa-zip $(ZIP_OBJS) $(ZIP_OBJS:.o=.d)
-	rm -f paf-one-to-one paf-one-to-one.d
+	rm -f paf-unalign paf-unalign.d
