@@ -116,34 +116,61 @@ span, widened, out of every record that lost an overlap.  Those options are no l
 
 ### paf-unalign
 
-[gaffilter](#gaffilter) resolves alignments that claim the same stretch of a *query*.  `paf-unalign` does the
-same for the *target*, one haplotype at a time: a haplotype (a query name up to its first `|`, so the event name of
-`id=EVENT|CONTIG`) should not be aligned to one stretch of a target twice, unless it really has two copies of it.
+Cuts out of a PAF's lines, exactly, by CIGAR, the stretches that should not be aligned where they are, and keeps the
+rest of each line.  It has two steps, and at least one must be asked for.  With both, `--one-to-one` runs first and
+`--divergent` judges the lines as it leaves them, whatever order the options are given in.  (`--one-to-one` alone is
+what `paf-one-to-one` was.)
 
-Wherever two or more lines of one haplotype cover the same position of the same target:
+**`--one-to-one`.**  [gaffilter](#gaffilter) resolves alignments that claim the same stretch of a *query*.  This step
+does the same for the *target*, one haplotype at a time: a haplotype (a query name up to its first `|`, so the event
+name of `id=EVENT|CONTIG`) should not be aligned to one stretch of a target twice, unless it really has two copies of
+it.  Wherever two or more lines of one haplotype cover the same position of the same target:
 
 * the lines whose local mismatch rate there (`X / (= + X)`) is less than `--margin` (0.005) above the best one's are
   kept, so two copies about as close to the target as each other both stay.  The best line is always kept, so
   `--margin 0` leaves exactly one line on each stretch;
-* the stretch is cut out of the others, exactly, by CIGAR.  The rest of each line is kept, with its coordinates and
-  columns 10 and 11 updated, and any indel left dangling at a cut stripped, as `gaf2paf` does.
+* the stretch is cut out of the others.  The rest of each line is kept, with its coordinates and columns 10 and 11
+  updated, and any indel left dangling at a cut stripped, as `gaf2paf` does.
 
 The local mismatch rate of a line over a contested stretch is taken from the line's own CIGAR over the stretch and
-`--pad` (25 kb) of target either side, in whole `--bin` (1 kb) columns.  Where that holds fewer than `--min-aligned`
-(5 kb) aligned bases, it is that of the line's parent record (the lines with the same query, `gm:i:` and `gl:i:`, as
-`gaf2paf` writes them) over the lines that start in the same `--window` (50 kb) of the query, or else of the whole record.
-The CIGARs must therefore tell matches from mismatches (`=` and `X`, as `minigraph -c` writes them): `M` counts as a match.
-
-`-r NAME` leaves the lines of queries `NAME|*` and `id=NAME|*` alone (the reference).  `-t PREFIX` limits the lines
-that take part to those on targets whose names start with it, and `-q`, `-b` and `-i` to those the line filter that
-follows in cactus (`minMAPQ`, `minGAFBlockLength`, `minIdentity`) will keep; a line that does not take part is written
-as it is, and neither cuts nor is cut.  `-l FILE` logs every stretch cut, with the line it was cut from, its rate, the
+`--pad` (25 kb) of target either side, in whole `--one-to-one-bin` (1 kb) columns.  Where that holds fewer than
+`--min-aligned` (5 kb) aligned bases, it is that of the line's parent record (the lines with the same query, `gm:i:`
+and `gl:i:`, as `gaf2paf` writes them) over the lines that start in the same `--window` (50 kb) of the query, or else
+of the whole record.  `--one-to-one-log FILE` logs every stretch cut, with the line it was cut from, its rate, the
 best rate and the line that had it.
 
-The input is read twice, so it must be a file.  Lines come out in input order.
+**`--divergent`.**  An inversion flanked by inverted repeats is often placed with its breakpoints at the inner ends of
+the repeats.  A contig that carries it then has its repeat arms aligned on the forward strand, each to the copy of
+the repeat it does not come from, at the divergence between the two copies: a stretch of dense mismatches next to
+the inverted alignment.  Those bases are not homologous to what they are aligned to, and a graph built from the PAF
+turns them into false variation.  This step cuts them out.  It does not find where they do belong.
+
+Everything is measured along the query, one contig (column 1) and one strand at a time:
+
+* a `--divergent-bin` (500 bp) bin of the contig is flagged when the lines of that strand have at least `--bin-rate`
+  (0.02) x its width in mismatched bases in it, and a mismatch rate of at least `--bin-rate`;
+* a stretch is a run of flagged bins, with at most one unflagged bin between two of them, that has at least
+  `--min-bins` (3) flagged bins and a mismatch rate of at least `--min-rate` (0.03) over them;
+* the minority strand of a contig is the one with fewer matching bases (column 10) over all of its lines.  A stretch
+  is cut when it is on the minority strand, or when a minority-strand line with at least `--min-strand-matches`
+  (1000) matching bases lies within `--max-distance` (100 kb) of it on the contig.
+
+A divergent stretch with no strand switch near it is left alone, since it is as likely to be real divergence (the HLA
+genes, for one).  What is left of a cut line is written as in the other step, except that a piece with fewer than
+`--min-piece` (50) aligned bases is dropped.  `--divergent-log FILE` logs every stretch found, cut or not, with its
+counts and its distance to the minority strand.
+
+**Both steps.**  The CIGARs must tell matches from mismatches (`=` and `X`, as `minigraph -c` writes them): `M`
+counts as a match.  `-r NAME` leaves the lines of queries `NAME|*` and `id=NAME|*` alone (the reference).  `-t PREFIX`
+limits the lines that take part to those on targets whose names start with it, and `-q`, `-b` and `-i` to those the
+line filter that follows in cactus (`minMAPQ`, `minGAFBlockLength`, `minIdentity`) will keep; a line that does not
+take part, or has no CIGAR, is written as it is: it neither cuts nor is cut, nor counts towards its contig's strands.
+
+The input is read more than once, so it must be a file.  Lines come out in input order.  With both steps, the PAF
+between them is written beside the input (`--tmp-dir` to put it elsewhere) and removed.
 
 ```
-paf-unalign graphmap.paf -r CHM13 -t 'id=_MINIGRAPH_|' -l cut.tsv > one-to-one.paf
+paf-unalign graphmap.paf --one-to-one --divergent -r CHM13 -t 'id=_MINIGRAPH_|' > out.paf
 ```
 
 ### paf2lastz

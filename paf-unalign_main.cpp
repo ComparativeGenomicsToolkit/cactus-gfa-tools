@@ -1,5 +1,9 @@
 /*
- * paf-unalign: make a PAF one-to-one in target space, haplotype by haplotype.
+ * paf-unalign: cut out of a PAF's lines, by CIGAR, the stretches that should not be aligned where they
+ * are, and keep the rest of each line.  There are two steps, and either or both can be asked for; with
+ * both, --one-to-one runs first and --divergent judges the lines as it leaves them.
+ *
+ * --one-to-one: make a PAF one-to-one in target space, haplotype by haplotype.
  *
  * gaffilter resolves two alignments that claim the same stretch of a *query*.  This is the other
  * direction: two stretches of one haplotype that are aligned to the same stretch of a *target*.
@@ -13,16 +17,36 @@
  * by CIGAR.  The rest of every line is kept.
  *
  * Local mismatch rate of a line over a contested stretch [p, q) = X / (= + X), taken from
- *   1. the line's own CIGAR over target [p - pad, q + pad) (in whole --bin columns), if that holds
- *      at least --min-aligned aligned bases; otherwise
+ *   1. the line's own CIGAR over target [p - pad, q + pad) (in whole --one-to-one-bin columns), if
+ *      that holds at least --min-aligned aligned bases; otherwise
  *   2. the lines of its parent record (same query, gm:i: and gl:i:, as gaf2paf writes them) that
  *      start in the same --window of the query, if they do; otherwise
  *   3. the whole parent record.
  *
- * The input is read twice and so must be a file.  Lines come out in input order.
+ * --divergent: un-align the divergent stretches of a contig that lie beside a strand switch.
+ *
+ * An inversion flanked by inverted repeats is often placed with its breakpoints at the inner ends
+ * of the repeats.  A contig that carries the inversion then has its repeat arms aligned on the
+ * forward strand, each to the copy it does not come from, at the divergence between the two copies:
+ * a stretch of dense mismatches next to the inverted alignment.  Those bases are not homologous to
+ * what they are aligned to, and in a graph built from the PAF they come out as false variation.
+ *
+ * Everything is measured along the query, a contig (column 1) and a strand at a time:
+ *   bin      --divergent-bin bases of the contig.  It is flagged when the lines of that strand have
+ *            at least --bin-rate x its width in mismatched bases in it, and at least --bin-rate of
+ *            what they align
+ *   stretch  a run of flagged bins, with at most one unflagged bin between two of them, of at
+ *            least --min-bins flagged bins whose mismatch rate, together, is at least --min-rate
+ * The minority strand of a contig is the one with fewer matching bases (column 10) in all.  A
+ * stretch is cut when it is on the minority strand, or within --max-distance of a line of the
+ * minority strand that has at least --min-strand-matches matching bases.  A divergent stretch with
+ * no strand switch nearby is left alone: it is as likely to be real divergence.
+ *
+ * The input is read more than once and so must be a file.  Lines come out in input order.
  */
 
 #include <unistd.h>
+#include <signal.h>
 #include <getopt.h>
 #include <fcntl.h>
 #include <cstdio>
@@ -42,22 +66,24 @@
 using namespace std;
 
 static const char* PROG = "paf-unalign";
+// said after an error of the second step when it reads what the first step wrote
+static const char* DIE_NOTE = "";
 
 struct Params {
     double margin = 0.005;
     int64_t pad = 25000;
     int64_t min_aligned = 5000;
     int64_t window = 50000;
-    int64_t bin = 1000;
+    int64_t o2o_bin = 1000;
     int64_t min_mapq = 0;
     int64_t min_block = 0;
     double min_ident = 0;
     vector<string> refs;
     string target_prefix;
-    string log_path;
+    string o2o_log_path;
 };
 
-// one PAF line, as much of it as the decision needs
+// one PAF line, as much of it as the one-to-one decision needs
 struct Row {
     int64_t offset;     // of the line in the file
     int64_t ts, te;     // target interval
@@ -77,7 +103,7 @@ static inline int64_t floor_div(int64_t a, int64_t b) {
 }
 
 [[noreturn]] static void die(const string& msg) {
-    cerr << "[" << PROG << "] error: " << msg << endl;
+    cerr << "[" << PROG << "] error: " << msg << DIE_NOTE << endl;
     exit(1);
 }
 
@@ -125,6 +151,42 @@ static int find_tag(const string& line, const vector<pair<size_t, size_t>>& fiel
         }
     }
     return -1;
+}
+
+/* does a line take part (-t, -q, -b, -i; a line with no cigar, or an empty target interval, does not).
+   -q, -b and -i are those of the line filter cactus applies afterwards (cactus_graphmap.filter_paf) */
+static bool takes_part(const Params& P, const string& line, const vector<pair<size_t, size_t>>& fields, int64_t line_no) {
+    if (find_tag(line, fields, "cg:Z:") < 0 ||
+        parse_int(line, fields[8], line_no, "target end") <= parse_int(line, fields[7], line_no, "target start")) {
+        return false;
+    }
+    if (!P.target_prefix.empty() &&
+        line.compare(fields[5].first, min(fields[5].second, P.target_prefix.length()), P.target_prefix) != 0) {
+        return false;
+    }
+    int64_t query_len = parse_int(line, fields[1], line_no, "query length");
+    int64_t matches = parse_int(line, fields[9], line_no, "matches");
+    int64_t block = parse_int(line, fields[10], line_no, "block length");
+    int64_t mapq = parse_int(line, fields[11], line_no, "MAPQ");
+    int gl = find_tag(line, fields, "gl:i:");
+    int gi = find_tag(line, fields, "gi:f:");
+    double ident = (double)matches / ((double)block + 0.00000001);
+    if (gi >= 0) {
+        ident = min(ident, atof(line.c_str() + fields[gi].first + 5));
+    }
+    int64_t record_block = gl >= 0 ? parse_int(line, make_pair(fields[gl].first + 5, fields[gl].second - 5), line_no, "gl:i:") : -1;
+    return mapq >= P.min_mapq && ident >= P.min_ident &&
+        (record_block < 0 || query_len <= P.min_block || record_block >= P.min_block);
+}
+
+// is a haplotype (a query name up to its first '|') one of the references, whose lines are never cut
+static bool is_ref_haplotype(const Params& P, const string& hap) {
+    for (const string& ref : P.refs) {
+        if (hap == ref || hap == "id=" + ref) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // the cigar in [start, start + length) of line, in target order
@@ -263,100 +325,8 @@ struct Trim {
     int src;            // which of the three rates mm is
 };
 
-static void help(char** argv) {
-    cerr << "usage: " << argv[0] << " [options] <paf> > output.paf" << endl
-         << "Make a PAF one-to-one in target space, one haplotype at a time.  A haplotype is a query name up to" << endl
-         << "its first '|'.  Wherever two or more lines of one haplotype cover the same position of the same target," << endl
-         << "the lines whose local mismatch rate (X / (= + X)) there is less than --margin above the best are kept, and" << endl
-         << "the stretch is cut out of the others by CIGAR.  The rest of each line is kept.  The local rate is the" << endl
-         << "line's own, over the stretch and --pad either side; where that is under --min-aligned bases, it is" << endl
-         << "that of its parent record (same query, gm:i: and gl:i:) in the same --window of the query, or else" << endl
-         << "of the whole record.  The input is read twice, so it must be a file." << endl
-         << endl
-         << "options: " << endl
-         << "    -g, --margin F               Keep every line whose mismatch rate is less than this above the best [0.005]" << endl
-         << "                                 (the best line is always kept, so 0 keeps exactly one line per stretch)" << endl
-         << "    -r, --ref NAME               Never cut the lines of queries NAME|* or id=NAME|* (may be repeated)" << endl
-         << "    -t, --target-prefix PREFIX   Only lines whose target name starts with PREFIX take part" << endl
-         << "    -q, --min-mapq N             Only lines with MAPQ >= N take part [0]" << endl
-         << "    -b, --min-block-length N     Only lines whose record's block length (gl:i:) is >= N take part," << endl
-         << "                                 or whose query is no longer than N [0]" << endl
-         << "    -i, --min-identity F         Only lines with identity >= F take part (the lower of the line's" << endl
-         << "                                 and its record's, gi:f:) [0]" << endl
-         << "    -p, --pad N                  Target bases either side of a stretch that its rate is taken over [25000]" << endl
-         << "    -a, --min-aligned N          Fewest aligned bases a rate is taken from [5000]" << endl
-         << "    -w, --window N               Query window of the record-level rate [50000]" << endl
-         << "    -B, --bin N                  Target column width the line's own rate is counted in [1000]" << endl
-         << "    -l, --log FILE               Write one line per stretch cut to FILE" << endl
-         << endl
-         << "Lines that do not take part (-t, -q, -b, -i) are written as they are: they neither cut other lines" << endl
-         << "nor are cut.  -q, -b and -i are those of the line filter that follows in cactus, so that a line it" << endl
-         << "is about to drop does not cost another line its alignment." << endl;
-}
-
-int main(int argc, char** argv) {
-    check_stdout_at_exit();
-
-    Params P;
-    int c;
-    optind = 1;
-    while (true) {
-        static const struct option long_options[] = {
-            {"help", no_argument, 0, 'h'},
-            {"margin", required_argument, 0, 'g'},
-            {"ref", required_argument, 0, 'r'},
-            {"target-prefix", required_argument, 0, 't'},
-            {"min-mapq", required_argument, 0, 'q'},
-            {"min-block-length", required_argument, 0, 'b'},
-            {"min-identity", required_argument, 0, 'i'},
-            {"pad", required_argument, 0, 'p'},
-            {"min-aligned", required_argument, 0, 'a'},
-            {"window", required_argument, 0, 'w'},
-            {"bin", required_argument, 0, 'B'},
-            {"log", required_argument, 0, 'l'},
-            {0, 0, 0, 0}
-        };
-        int option_index = 0;
-        c = getopt_long(argc, argv, "hg:r:t:q:b:i:p:a:w:B:l:", long_options, &option_index);
-        if (c == -1) {
-            break;
-        }
-        try {
-            switch (c) {
-            case 'g': P.margin = stod(optarg); break;
-            case 'r': P.refs.push_back(optarg); break;
-            case 't': P.target_prefix = optarg; break;
-            case 'q': P.min_mapq = stol(optarg); break;
-            case 'b': P.min_block = stol(optarg); break;
-            case 'i': P.min_ident = stod(optarg); break;
-            case 'p': P.pad = stol(optarg); break;
-            case 'a': P.min_aligned = stol(optarg); break;
-            case 'w': P.window = stol(optarg); break;
-            case 'B': P.bin = stol(optarg); break;
-            case 'l': P.log_path = optarg; break;
-            case 'h':
-            case '?':
-                help(argv);
-                exit(1);
-            default:
-                abort();
-            }
-        } catch (const exception&) {
-            die(string("cannot read the value of -") + (char)c + ": " + optarg);
-        }
-    }
-    if (optind != argc - 1) {
-        help(argv);
-        return 1;
-    }
-    if (P.margin < 0 || P.pad < 0 || P.min_aligned < 1 || P.window < 1 || P.bin < 1) {
-        die("--margin and --pad cannot be negative, and --min-aligned, --window and --bin must be at least 1");
-    }
-    string paf_path = argv[optind];
-    if (paf_path == "-") {
-        die("the input is read twice and so cannot be standard input");
-    }
-
+/* the one-to-one step: paf_path to out.  Returns the M columns of the lines it judged */
+static int64_t one_to_one(const Params& P, const string& paf_path, ostream& out) {
     // ---- pass 1: every line's coordinates, and each record's mismatch counts ----
     ifstream paf(paf_path);
     if (!paf) {
@@ -392,18 +362,12 @@ int main(int argc, char** argv) {
         if (line.length() > 0xFFFFFFFFull) {
             die("line " + to_string(line_no) + " is longer than 4 GiB");
         }
-        int64_t query_len = parse_int(line, fields[1], line_no, "query length");
         row.qs = parse_int(line, fields[2], line_no, "query start");
         row.ts = parse_int(line, fields[7], line_no, "target start");
         row.te = parse_int(line, fields[8], line_no, "target end");
-        int64_t matches = parse_int(line, fields[9], line_no, "matches");
-        int64_t block = parse_int(line, fields[10], line_no, "block length");
-        int64_t mapq = parse_int(line, fields[11], line_no, "MAPQ");
-
         int cg = find_tag(line, fields, "cg:Z:");
         int gm = find_tag(line, fields, "gm:i:");
         int gl = find_tag(line, fields, "gl:i:");
-        int gi = find_tag(line, fields, "gi:f:");
 
         // the haplotype: the query name up to its first '|'
         size_t bar = line.find('|', fields[0].first);
@@ -438,22 +402,7 @@ int main(int argc, char** argv) {
         }
         row.rec = rec_it->second;
 
-        // does it take part
-        bool in_scope = cg >= 0 && row.te > row.ts;
-        if (in_scope && !P.target_prefix.empty() &&
-            line.compare(fields[5].first, min(fields[5].second, P.target_prefix.length()), P.target_prefix) != 0) {
-            in_scope = false;
-        }
-        if (in_scope) {
-            // the line filter cactus applies afterwards (cactus_graphmap.filter_paf)
-            double ident = (double)matches / ((double)block + 0.00000001);
-            if (gi >= 0) {
-                ident = min(ident, atof(line.c_str() + fields[gi].first + 5));
-            }
-            int64_t record_block = gl >= 0 ? parse_int(line, make_pair(fields[gl].first + 5, fields[gl].second - 5), line_no, "gl:i:") : -1;
-            in_scope = mapq >= P.min_mapq && ident >= P.min_ident &&
-                (record_block < 0 || query_len <= P.min_block || record_block >= P.min_block);
-        }
+        bool in_scope = takes_part(P, line, fields, line_no);
         row.takes_part = in_scope;
         if (!in_scope) {
             ++lines_out_of_scope;
@@ -496,11 +445,7 @@ int main(int argc, char** argv) {
     // (rgfa2paf writes the reference's own as one M each)
     int64_t m_columns = 0;
     for (size_t h = 0; h < hap_names.size(); ++h) {
-        for (const string& ref : P.refs) {
-            if (hap_names[h] == ref || hap_names[h] == "id=" + ref) {
-                hap_is_ref[h] = true;
-            }
-        }
+        hap_is_ref[h] = is_ref_haplotype(P, hap_names[h]);
         if (!hap_is_ref[h]) {
             m_columns += hap_m_columns[h];
         }
@@ -541,8 +486,8 @@ int main(int argc, char** argv) {
         load_ops(i, buffer, fields, ops);
         const Row& row = rows[i];
         Prefix& prefix = prefixes[i];
-        prefix.b0 = row.ts / P.bin;
-        size_t n_bins = (row.te - 1) / P.bin - prefix.b0 + 1;
+        prefix.b0 = row.ts / P.o2o_bin;
+        size_t n_bins = (row.te - 1) / P.o2o_bin - prefix.b0 + 1;
         vector<int64_t> x(n_bins, 0), al(n_bins, 0);
         int64_t tpos = row.ts;
         for (const Op& op : ops) {
@@ -558,8 +503,8 @@ int main(int argc, char** argv) {
                 die("line " + to_string((int64_t)i + 1) + ": the cigar runs past the target end");
             }
             while (tpos < e) {
-                int64_t k = tpos / P.bin;
-                int64_t s = min(e, (k + 1) * P.bin);
+                int64_t k = tpos / P.o2o_bin;
+                int64_t s = min(e, (k + 1) * P.o2o_bin);
                 al[k - prefix.b0] += s - tpos;
                 if (op.first == 'X') {
                     x[k - prefix.b0] += s - tpos;
@@ -579,8 +524,8 @@ int main(int argc, char** argv) {
     auto local_rate = [&](uint32_t i, int64_t p, int64_t q) -> pair<double, int> {
         const Prefix& prefix = prefix_of(i);
         int64_t n = (int64_t)prefix.ca.size() - 1;
-        int64_t lo = max((int64_t)0, floor_div(p - P.pad, P.bin) - prefix.b0);
-        int64_t hi = min(n, floor_div(q + P.pad - 1, P.bin) - prefix.b0 + 1);
+        int64_t lo = max((int64_t)0, floor_div(p - P.pad, P.o2o_bin) - prefix.b0);
+        int64_t hi = min(n, floor_div(q + P.pad - 1, P.o2o_bin) - prefix.b0 + 1);
         if (hi > lo && prefix.ca[hi] - prefix.ca[lo] >= P.min_aligned) {
             return make_pair((double)(prefix.cx[hi] - prefix.cx[lo]) / (double)(prefix.ca[hi] - prefix.ca[lo]), 1);
         }
@@ -686,10 +631,10 @@ int main(int argc, char** argv) {
 
     // ---- pass 2: write the lines, cutting the ones that lost a stretch ----
     ofstream log;
-    if (!P.log_path.empty()) {
-        log.open(P.log_path);
+    if (!P.o2o_log_path.empty()) {
+        log.open(P.o2o_log_path);
         if (!log) {
-            die("unable to open log: " + P.log_path);
+            die("unable to open log: " + P.o2o_log_path);
         }
         log << "haplotype\tquery\tq_start\tq_end\tstrand\ttarget\tt_start\tt_end\tmismatch_rate\trate_source\tbest_rate\tkeeper_query\tkeeper_q_start\n";
     }
@@ -712,7 +657,7 @@ int main(int argc, char** argv) {
             ++t1;
         }
         if (t1 == t0) {
-            cout << line << "\n";
+            out << line << "\n";
             ++lines_out;
             continue;
         }
@@ -812,7 +757,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            cout << out_line << "\n";
+            out << out_line << "\n";
             ++lines_out;
             ++pieces_out;
             ++written;
@@ -826,7 +771,7 @@ int main(int argc, char** argv) {
     if (log.is_open()) {
         log.close();
         if (log.fail()) {
-            die("failed to write log: " + P.log_path);
+            die("failed to write log: " + P.o2o_log_path);
         }
     }
 
@@ -834,15 +779,766 @@ int main(int argc, char** argv) {
     for (int64_t bp : hap_bp) {
         haps_cut += bp > 0;
     }
-    cerr << "[" << PROG << "]: " << rows.size() << " lines in (" << lines_out_of_scope << " not taking part), " << lines_out << " out; "
+    cerr << "[" << PROG << " one-to-one]: " << rows.size() << " lines in (" << lines_out_of_scope << " not taking part), " << lines_out << " out; "
          << groups << " haplotype x target groups of two or more lines" << endl
-         << "[" << PROG << "]: " << contested_bp << " bp covered more than once by a haplotype, " << contested_bp_all_kept
+         << "[" << PROG << " one-to-one]: " << contested_bp << " bp covered more than once by a haplotype, " << contested_bp_all_kept
          << " bp of it kept whole (every line within " << P.margin << " of the best)" << endl
-         << "[" << PROG << "]: cut " << bp_cut << " bp out of " << rows_cut << " lines of " << haps_cut << " haplotypes ("
+         << "[" << PROG << " one-to-one]: cut " << bp_cut << " bp out of " << rows_cut << " lines of " << haps_cut << " haplotypes ("
          << rows_removed << " lines removed entirely, " << pieces_out << " pieces written, " << pieces_dropped
          << " pieces with no aligned base left dropped)" << endl
-         << "[" << PROG << "]: cut stretches by rate source: line's own " << src_bp[1] << " bp, record window " << src_bp[2]
+         << "[" << PROG << " one-to-one]: cut stretches by rate source: line's own " << src_bp[1] << " bp, record window " << src_bp[2]
          << " bp, whole record " << src_bp[3] << " bp" << endl;
+    return m_columns;
+}
+
+struct DivParams {
+    double min_rate = 0.03;
+    int64_t max_distance = 100000;
+    int64_t bin = 500;
+    double bin_rate = 0.02;
+    int64_t min_bins = 3;
+    int64_t min_strand_matches = 1000;
+    int64_t min_piece = 50;
+    string log_path;
+};
+
+static const uint32_t NO_CONTIG = 0xFFFFFFFFu;
+
+// where a line is, and whose it is
+struct DivRow {
+    int64_t offset;     // of the line in the file
+    uint32_t length;    // of the line, without its newline
+    uint32_t contig;    // NO_CONTIG for a line that is written as it is
+};
+
+typedef pair<int64_t, int64_t> Interval;
+
+// the columns of a line that the decision and the cut need
+struct DivLine {
+    vector<pair<size_t, size_t>> fields;
+    int64_t qlen, qs, qe, ts, te, matches;
+    int strand;     // 0 forward, 1 reverse
+    int cg;         // field of the cigar, or -1
+};
+
+static void parse_div_line(const string& line, int64_t line_no, DivLine& p) {
+    split_fields(line, p.fields);
+    if (p.fields.size() < 12) {
+        die("line " + to_string(line_no) + " has " + to_string(p.fields.size()) + " columns, and a PAF line has at least 12");
+    }
+    p.qlen = parse_int(line, p.fields[1], line_no, "query length");
+    p.qs = parse_int(line, p.fields[2], line_no, "query start");
+    p.qe = parse_int(line, p.fields[3], line_no, "query end");
+    p.ts = parse_int(line, p.fields[7], line_no, "target start");
+    p.te = parse_int(line, p.fields[8], line_no, "target end");
+    p.matches = parse_int(line, p.fields[9], line_no, "matches");
+    char strand = p.fields[4].second == 1 ? line[p.fields[4].first] : '?';
+    if (strand != '+' && strand != '-') {
+        die("line " + to_string(line_no) + ": the strand is neither + nor -");
+    }
+    p.strand = strand == '-';
+    if (p.qs > p.qe || p.qe > p.qlen) {
+        die("line " + to_string(line_no) + ": the query interval is not inside the query");
+    }
+    p.cg = find_tag(line, p.fields, "cg:Z:");
+}
+
+/* the distance from [a, b) to the nearest of the intervals, 0 if one overlaps it and -1 if there
+   are none.  The intervals are sorted by start, and max_end[i] is the largest end of the first i */
+static int64_t distance_to(const vector<Interval>& intervals, const vector<int64_t>& max_end, int64_t a, int64_t b) {
+    if (intervals.empty()) {
+        return -1;
+    }
+    int64_t best = -1;
+    // the first that starts at or after b, and whichever of those starting before b reaches furthest
+    size_t i = lower_bound(intervals.begin(), intervals.end(), make_pair(b, (int64_t)0)) - intervals.begin();
+    if (i < intervals.size()) {
+        best = intervals[i].first - b;
+    }
+    if (i > 0) {
+        int64_t d = max_end[i] > a ? 0 : a - max_end[i];
+        if (best < 0 || d < best) {
+            best = d;
+        }
+    }
+    return best;
+}
+
+struct Stretch {
+    int64_t a, b;       // query interval, in whole bins
+};
+
+/* the divergent-stretch step: paf_path to out.  Returns the M columns of the lines it judged */
+static int64_t unalign_divergent(const DivParams& D, const Params& P, const string& paf_path, ostream& out) {
+    // ---- pass 1: where every line is, and which contig it belongs to ----
+    ifstream paf(paf_path);
+    if (!paf) {
+        die("unable to open paf: " + paf_path);
+    }
+    vector<DivRow> rows;
+    unordered_map<string, uint32_t> contig_ids;
+    vector<string> contig_names;
+    vector<uint32_t> contig_rows;       // lines of each contig
+    string line, key;
+    vector<pair<size_t, size_t>> fields;
+    int64_t offset = 0, line_no = 0, ref_lines = 0, lines_out_of_scope = 0;
+    while (getline(paf, line)) {
+        ++line_no;
+        DivRow row;
+        row.offset = offset;
+        offset += line.length() + 1;
+        if (line.length() > 0xFFFFFFFFull) {
+            die("line " + to_string(line_no) + " is longer than 4 GiB");
+        }
+        row.length = line.length();
+        row.contig = NO_CONTIG;
+        if (rows.size() >= 0xFFFFFFFEull) {
+            die("more than 4 billion lines");
+        }
+        if (!line.empty() && line[0] != '#') {
+            split_fields(line, fields);
+            if (fields.size() < 12) {
+                die("line " + to_string(line_no) + " has " + to_string(fields.size()) + " columns, and a PAF line has at least 12");
+            }
+            // the reference's own lines: the query name up to its first '|'
+            size_t bar = line.find('|');
+            key.assign(line, 0, (bar == string::npos || bar >= fields[0].second) ? fields[0].second : bar);
+            if (is_ref_haplotype(P, key)) {
+                ++ref_lines;
+            } else if (!takes_part(P, line, fields, line_no)) {
+                ++lines_out_of_scope;
+            } else {
+                key.assign(line, 0, fields[0].second);
+                auto it = contig_ids.find(key);
+                if (it == contig_ids.end()) {
+                    it = contig_ids.insert(make_pair(key, (uint32_t)contig_names.size())).first;
+                    contig_names.push_back(key);
+                    contig_rows.push_back(0);
+                }
+                row.contig = it->second;
+                ++contig_rows[row.contig];
+            }
+        }
+        rows.push_back(row);
+    }
+    paf.close();
+
+    // the lines of each contig, in input order
+    vector<size_t> contig_start(contig_names.size() + 1, 0);
+    for (size_t k = 0; k < contig_names.size(); ++k) {
+        contig_start[k + 1] = contig_start[k] + contig_rows[k];
+    }
+    vector<uint32_t> order(contig_start.back());
+    {
+        vector<size_t> next(contig_start.begin(), contig_start.end() - 1);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].contig != NO_CONTIG) {
+                order[next[rows[i].contig]++] = i;
+            }
+        }
+    }
+
+    // ---- the stretches of each contig ----
+    int fd = open(paf_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        die("unable to open paf: " + paf_path);
+    }
+    auto read_line = [&](uint32_t i, string& out) {
+        out.resize(rows[i].length);
+        size_t done = 0;
+        while (done < out.size()) {
+            ssize_t got = pread(fd, &out[done], out.size() - done, rows[i].offset + done);
+            if (got <= 0) {
+                die("unable to read " + paf_path + " again: it must be a file that does not change");
+            }
+            done += got;
+        }
+    };
+    ofstream log;
+    if (!D.log_path.empty()) {
+        log.open(D.log_path);
+        if (!log) {
+            die("unable to open log: " + D.log_path);
+        }
+        log << "query\tstrand\tq_start\tq_end\tflagged_bins\taligned\tmismatches\tmismatch_rate\tminority_strand\tdistance\tcut\n";
+    }
+
+    // the stretches to cut, by contig and strand, each list in query order
+    unordered_map<uint64_t, vector<Stretch>> cuts;
+    const double EPS = 1e-9;
+    int64_t stretches = 0, stretches_minority = 0, stretches_beside = 0, stretches_left = 0;
+    int64_t aligned_cut = 0, aligned_left = 0, contigs_cut = 0, m_columns = 0;
+    DivLine parsed;
+    string buffer;
+    vector<uint32_t> bin_aligned[2], bin_x[2];
+    vector<Interval> strand_rows[2];
+    vector<int64_t> max_end;
+    for (size_t k = 0; k < contig_names.size(); ++k) {
+        int64_t strand_matches[2] = {0, 0};
+        int64_t contig_len = -1;
+        bool any_x = false;
+        strand_rows[0].clear();
+        strand_rows[1].clear();
+        for (size_t o = contig_start[k]; o < contig_start[k + 1]; ++o) {
+            uint32_t i = order[o];
+            read_line(i, buffer);
+            parse_div_line(buffer, (int64_t)i + 1, parsed);
+            if (contig_len < 0) {
+                contig_len = parsed.qlen;
+                size_t n_bins = (contig_len + D.bin - 1) / D.bin;
+                for (int s = 0; s < 2; ++s) {
+                    bin_aligned[s].assign(n_bins, 0);
+                    bin_x[s].assign(n_bins, 0);
+                }
+            } else if (parsed.qlen != contig_len) {
+                die("line " + to_string((int64_t)i + 1) + ": the query length is not the one given earlier for " + contig_names[k]);
+            }
+            int s = parsed.strand;
+            strand_matches[s] += parsed.matches;
+            if (parsed.matches >= D.min_strand_matches) {
+                strand_rows[s].push_back(make_pair(parsed.qs, parsed.qe));
+            }
+            assert(parsed.cg >= 0);
+            // the line's aligned and mismatched bases, in bins of the contig.  The cigar runs along the
+            // target, so backwards along the query of a reverse-strand line
+            int64_t qoff = 0, n = 0, qspan = parsed.qe - parsed.qs;
+            size_t cg_end = parsed.fields[parsed.cg].first + parsed.fields[parsed.cg].second;
+            for (size_t j = parsed.fields[parsed.cg].first + 5; j < cg_end; ++j) {
+                char ch = buffer[j];
+                if (ch >= '0' && ch <= '9') {
+                    n = n * 10 + (ch - '0');
+                    continue;
+                }
+                if (ch == 'I') {
+                    qoff += n;
+                } else if (ch == '=' || ch == 'X' || ch == 'M') {
+                    if (qoff + n > qspan) {
+                        die("line " + to_string((int64_t)i + 1) + ": the cigar runs past the query end");
+                    }
+                    int64_t lo = s ? parsed.qe - qoff - n : parsed.qs + qoff;
+                    int64_t hi = lo + n;
+                    for (int64_t p = lo; p < hi;) {
+                        int64_t b = p / D.bin;
+                        int64_t e = min(hi, (b + 1) * D.bin);
+                        bin_aligned[s][b] += e - p;
+                        if (ch == 'X') {
+                            bin_x[s][b] += e - p;
+                        }
+                        p = e;
+                    }
+                    any_x = any_x || ch == 'X';
+                    if (ch == 'M') {
+                        m_columns += n;
+                    }
+                    qoff += n;
+                } else if (ch != 'D') {
+                    die("line " + to_string((int64_t)i + 1) + ": cannot read the cigar at \"" + buffer.substr(j, 10) +
+                        "\" (expected =, X, M, I and D operations)");
+                }
+                n = 0;
+            }
+            if (qoff != qspan) {
+                die("line " + to_string((int64_t)i + 1) + ": the cigar does not span the line's query interval");
+            }
+        }
+        if (!any_x) {
+            continue;
+        }
+        // the minority strand, and its lines
+        int major = strand_matches[0] >= strand_matches[1] ? 0 : 1;
+        vector<Interval>& minority = strand_rows[1 - major];
+        sort(minority.begin(), minority.end());
+        max_end.assign(minority.size() + 1, 0);
+        for (size_t j = 0; j < minority.size(); ++j) {
+            max_end[j + 1] = max(max_end[j], minority[j].second);
+        }
+        bool contig_cut = false;
+        for (int s = 0; s < 2; ++s) {
+            int64_t n_bins = bin_aligned[s].size();
+            // a run of flagged bins: [first, last] bins, how many are flagged, and their counts
+            int64_t first = -1, last = -1, flagged = 0, run_aligned = 0, run_x = 0;
+            auto flush = [&]() {
+                if (first < 0) {
+                    return;
+                }
+                if (flagged >= D.min_bins && (double)run_x + EPS >= D.min_rate * (double)run_aligned) {
+                    int64_t a = first * D.bin, b = min(contig_len, (last + 1) * D.bin);
+                    bool on_minority = s != major;
+                    int64_t dist = on_minority ? 0 : distance_to(minority, max_end, a, b);
+                    bool cut = on_minority || (dist >= 0 && dist <= D.max_distance);
+                    ++stretches;
+                    if (cut) {
+                        cuts[((uint64_t)k << 1) | (uint64_t)s].push_back({a, b});
+                        contig_cut = true;
+                        aligned_cut += run_aligned;
+                        ++(on_minority ? stretches_minority : stretches_beside);
+                    } else {
+                        aligned_left += run_aligned;
+                        ++stretches_left;
+                    }
+                    if (log.is_open()) {
+                        char rate[32];
+                        snprintf(rate, sizeof(rate), "%.4f", (double)run_x / (double)run_aligned);
+                        log << contig_names[k] << "\t" << (s ? '-' : '+') << "\t" << a << "\t" << b << "\t" << flagged << "\t"
+                            << run_aligned << "\t" << run_x << "\t" << rate << "\t" << (on_minority ? 1 : 0) << "\t" << dist << "\t"
+                            << (cut ? 1 : 0) << "\n";
+                    }
+                }
+                first = -1;
+            };
+            for (int64_t b = 0; b < n_bins; ++b) {
+                double x = bin_x[s][b], al = bin_aligned[s][b];
+                if (x <= 0 || x + EPS < D.bin_rate * (double)D.bin || x + EPS < D.bin_rate * al) {
+                    continue;
+                }
+                if (first >= 0 && b > last + 2) {
+                    flush();
+                }
+                if (first < 0) {
+                    first = b;
+                    flagged = run_aligned = run_x = 0;
+                }
+                last = b;
+                ++flagged;
+                run_aligned += bin_aligned[s][b];
+                run_x += bin_x[s][b];
+            }
+            flush();
+        }
+        contigs_cut += contig_cut;
+    }
+    close(fd);
+    if (log.is_open()) {
+        log.close();
+        if (log.fail()) {
+            die("failed to write log: " + D.log_path);
+        }
+    }
+
+    // ---- pass 2: write the lines, cutting the stretches out of those that cross one ----
+    paf.open(paf_path);
+    if (!paf) {
+        die("unable to open paf: " + paf_path);
+    }
+    int64_t rows_cut = 0, rows_removed = 0, pieces_out = 0, pieces_dropped = 0, lines_out = 0, bp_cut = 0;
+    vector<Op> ops, piece;
+    vector<Interval> gone, keep;
+    string out_line;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (!getline(paf, line) || line.length() != rows[i].length) {
+            die(paf_path + " changed while it was being read");
+        }
+        const vector<Stretch>* stretch_list = nullptr;
+        if (rows[i].contig != NO_CONTIG && !cuts.empty()) {
+            // the strand is column 5: find it without splitting every line
+            size_t pos = 0;
+            for (int f = 0; f < 4 && pos != string::npos; ++f) {
+                pos = line.find('\t', pos);
+                pos = pos == string::npos ? pos : pos + 1;
+            }
+            if (pos != string::npos && pos < line.length()) {
+                auto it = cuts.find(((uint64_t)rows[i].contig << 1) | (uint64_t)(line[pos] == '-'));
+                if (it != cuts.end()) {
+                    stretch_list = &it->second;
+                }
+            }
+        }
+        if (stretch_list != nullptr) {
+            parse_div_line(line, (int64_t)i + 1, parsed);
+            // the stretches that this line crosses, as offsets into its query in the cigar's direction
+            gone.clear();
+            auto it = lower_bound(stretch_list->begin(), stretch_list->end(), parsed.qs,
+                                  [](const Stretch& st, int64_t q) { return st.b <= q; });
+            for (; it != stretch_list->end() && it->a < parsed.qe; ++it) {
+                int64_t a = max(it->a, parsed.qs), b = min(it->b, parsed.qe);
+                gone.push_back(parsed.strand ? make_pair(parsed.qe - b, parsed.qe - a) : make_pair(a - parsed.qs, b - parsed.qs));
+            }
+            if (gone.empty()) {
+                stretch_list = nullptr;
+            }
+        }
+        if (stretch_list == nullptr) {
+            out << line << "\n";
+            ++lines_out;
+            continue;
+        }
+        sort(gone.begin(), gone.end());
+        parse_cigar(line, parsed.fields[parsed.cg].first + 5, parsed.fields[parsed.cg].second - 5, ops, (int64_t)i + 1);
+        int64_t qspan = parsed.qe - parsed.qs;
+        {
+            int64_t tlen = 0, qlen = 0;
+            for (const Op& op : ops) {
+                tlen += op.first != 'I' ? op.second : 0;
+                qlen += op.first != 'D' ? op.second : 0;
+            }
+            if (tlen != parsed.te - parsed.ts || qlen != qspan) {
+                die("line " + to_string((int64_t)i + 1) + ": the cigar does not span the line's query and target intervals");
+            }
+        }
+        ++rows_cut;
+        keep.clear();
+        int64_t at = 0;
+        for (const Interval& iv : gone) {
+            if (iv.first > at) {
+                keep.push_back(make_pair(at, iv.first));
+            }
+            at = iv.second;
+            bp_cut += iv.second - iv.first;
+        }
+        if (qspan > at) {
+            keep.push_back(make_pair(at, qspan));
+        }
+        // each kept interval [u, v) of the query, as its own line.  The cigar is walked once: an
+        // operation that runs past v is left for the next interval
+        size_t idx = 0;
+        int64_t tpos = parsed.ts, qoff = 0, written = 0;
+        for (const Interval& iv : keep) {
+            int64_t u = iv.first, v = iv.second;
+            piece.clear();
+            int64_t t0 = 0, q0 = 0;
+            while (idx < ops.size() && qoff < v) {
+                const Op& op = ops[idx];
+                if (op.first == 'D') {
+                    // a deletion belongs to the piece that has query bases on both sides of it
+                    if (u < qoff) {
+                        if (piece.empty()) {
+                            t0 = tpos;
+                            q0 = qoff;
+                        }
+                        piece.push_back(op);
+                    }
+                    tpos += op.second;
+                    ++idx;
+                    continue;
+                }
+                int64_t lo = max(qoff, u), hi = min(qoff + op.second, v);
+                if (lo < hi) {
+                    if (piece.empty()) {
+                        t0 = tpos + (op.first != 'I' ? lo - qoff : 0);
+                        q0 = lo;
+                    }
+                    piece.push_back(make_pair(op.first, hi - lo));
+                }
+                if (qoff + op.second > v) {
+                    break;
+                }
+                if (op.first != 'I') {
+                    tpos += op.second;
+                }
+                qoff += op.second;
+                ++idx;
+            }
+            // strip the indels left dangling at either end, as gaf2paf does
+            size_t head = 0;
+            while (head < piece.size() && !is_match(piece[head].first)) {
+                if (piece[head].first == 'I') {
+                    q0 += piece[head].second;
+                } else {
+                    t0 += piece[head].second;
+                }
+                ++head;
+            }
+            size_t tail = piece.size();
+            while (tail > head && !is_match(piece[tail - 1].first)) {
+                --tail;
+            }
+            int64_t ql = 0, tl = 0, matches = 0, block = 0, aligned = 0;
+            out_line.clear();
+            for (size_t j = head; j < tail;) {
+                int64_t n = 0;
+                char ch = piece[j].first;
+                for (; j < tail && piece[j].first == ch; ++j) {
+                    n += piece[j].second;
+                }
+                ql += ch != 'D' ? n : 0;
+                tl += ch != 'I' ? n : 0;
+                matches += (ch == '=' || ch == 'M') ? n : 0;
+                aligned += is_match(ch) ? n : 0;
+                block += n;
+                out_line += to_string(n);
+                out_line += ch;
+            }
+            if (aligned < D.min_piece) {
+                ++pieces_dropped;
+                continue;
+            }
+            int64_t qa = parsed.strand ? parsed.qe - q0 - ql : parsed.qs + q0;
+            for (size_t f = 0; f < parsed.fields.size(); ++f) {
+                if (f > 0) {
+                    out << '\t';
+                }
+                switch (f) {
+                case 2: out << qa; break;
+                case 3: out << qa + ql; break;
+                case 7: out << t0; break;
+                case 8: out << t0 + tl; break;
+                case 9: out << matches; break;
+                case 10: out << block; break;
+                default:
+                    if ((int)f == parsed.cg) {
+                        out << "cg:Z:" << out_line;
+                    } else {
+                        out.write(line.data() + parsed.fields[f].first, parsed.fields[f].second);
+                    }
+                }
+            }
+            out << "\n";
+            ++lines_out;
+            ++pieces_out;
+            ++written;
+        }
+        if (written == 0) {
+            ++rows_removed;
+        }
+    }
+
+    cerr << "[" << PROG << " divergent]: " << rows.size() << " lines in (" << ref_lines << " of a reference, " << lines_out_of_scope
+         << " not taking part), " << lines_out << " out; " << contig_names.size() << " contigs" << endl
+         << "[" << PROG << " divergent]: " << stretches << " divergent stretches: " << stretches_minority << " on a minority strand and "
+         << stretches_beside << " within " << D.max_distance << " bp of one cut (" << aligned_cut << " aligned bp, "
+         << contigs_cut << " contigs), " << stretches_left << " left alone (" << aligned_left << " aligned bp)" << endl
+         << "[" << PROG << " divergent]: cut " << bp_cut << " query bp out of " << rows_cut << " lines (" << rows_removed
+         << " lines removed entirely, " << pieces_out << " pieces written, " << pieces_dropped << " pieces with fewer than "
+         << D.min_piece << " aligned bases dropped)" << endl;
+    return m_columns;
+}
+
+// the PAF between the two steps, removed however the run ends
+static char tmp_path[4096] = "";
+
+static void remove_tmp() {
+    if (tmp_path[0]) {
+        unlink(tmp_path);
+        tmp_path[0] = '\0';
+    }
+}
+
+static void on_signal(int sig) {
+    if (tmp_path[0]) {
+        unlink(tmp_path);
+    }
+    _exit(128 + sig);
+}
+
+static void help(char** argv) {
+    cerr << "usage: " << argv[0] << " [options] <paf> > output.paf" << endl
+         << "Cut out of a PAF's lines, by CIGAR, the stretches that should not be aligned where they are, and keep the rest" << endl
+         << "of each line.  There are two steps, and at least one must be asked for.  With both, --one-to-one runs first and" << endl
+         << "--divergent judges the lines as it leaves them, whatever order the options are given in." << endl
+         << endl
+         << "steps:" << endl
+         << "    -1, --one-to-one             Make each haplotype one-to-one in target space.  A haplotype is a query name up" << endl
+         << "                                 to its first '|'.  Wherever two or more of its lines cover the same position of" << endl
+         << "                                 the same target, the lines whose local mismatch rate (X / (= + X)) there is less" << endl
+         << "                                 than --margin above the best are kept, and the stretch is cut out of the others" << endl
+         << "    -2, --divergent              Cut the divergent stretches of each contig (column 1) that lie beside a strand" << endl
+         << "                                 switch, as where an inversion's breakpoints were placed inside its flanking" << endl
+         << "                                 inverted repeats.  A stretch is a run of bins of the contig, on one strand, each" << endl
+         << "                                 at a mismatch rate of at least --bin-rate, and --min-rate together.  It is cut" << endl
+         << "                                 when it is on the contig's minority strand (the one with fewer matching bases," << endl
+         << "                                 column 10), or within --max-distance of a line on it" << endl
+         << endl
+         << "lines that take part, in both steps:" << endl
+         << "    -r, --ref NAME               Never cut the lines of queries NAME|* or id=NAME|* (may be repeated)" << endl
+         << "    -t, --target-prefix PREFIX   Only lines whose target name starts with PREFIX take part" << endl
+         << "    -q, --min-mapq N             Only lines with MAPQ >= N take part [0]" << endl
+         << "    -b, --min-block-length N     Only lines whose record's block length (gl:i:) is >= N take part," << endl
+         << "                                 or whose query is no longer than N [0]" << endl
+         << "    -i, --min-identity F         Only lines with identity >= F take part (the lower of the line's" << endl
+         << "                                 and its record's, gi:f:) [0]" << endl
+         << endl
+         << "--one-to-one options:" << endl
+         << "    -g, --margin F               Keep every line whose mismatch rate is less than this above the best [0.005]" << endl
+         << "                                 (the best line is always kept, so 0 keeps exactly one line per stretch)" << endl
+         << "    -p, --pad N                  Target bases either side of a stretch that its rate is taken over [25000]" << endl
+         << "    -a, --min-aligned N          Fewest aligned bases a line's own rate is taken from; under it, the rate is" << endl
+         << "                                 that of its parent record (same query, gm:i: and gl:i:) [5000]" << endl
+         << "    -w, --window N               Query window of the record-level rate (else the whole record) [50000]" << endl
+         << "        --one-to-one-bin N       Target bin the line's own rate is counted in [1000]" << endl
+         << "        --one-to-one-log FILE    Write one line per stretch cut to FILE" << endl
+         << endl
+         << "--divergent options:" << endl
+         << "    -m, --min-rate F             Mismatch rate a stretch needs, over its flagged bins [0.03]" << endl
+         << "    -d, --max-distance N         Cut a stretch on the majority strand only if a line of the minority strand" << endl
+         << "                                 is within this many query bases of it [100000]" << endl
+         << "    -x, --bin-rate F             A bin is flagged at this mismatch rate, and at least F x its width in" << endl
+         << "                                 mismatches [0.02]" << endl
+         << "    -n, --min-bins N             Fewest flagged bins in a stretch (one unflagged bin may lie between two) [3]" << endl
+         << "    -s, --min-strand-matches N   Fewest matching bases (column 10) of a minority-strand line that a stretch" << endl
+         << "                                 can be beside [1000]" << endl
+         << "    -k, --min-piece N            Drop what is left of a line between or beside this step's cuts when it has" << endl
+         << "                                 fewer aligned bases than this [50]" << endl
+         << "        --divergent-bin N        Query bin the mismatches are counted in [500]" << endl
+         << "        --divergent-log FILE     Write one line per stretch found to FILE, cut or not" << endl
+         << endl
+         << "general options:" << endl
+         << "    -T, --tmp-dir DIR            With both steps, where the PAF between them is written, and removed" << endl
+         << "                                 [the directory of <paf>]" << endl
+         << "    -h, --help                   Print this" << endl
+         << endl
+         << "A line that does not take part (-t, -q, -b, -i, or no cg:Z: tag) is written as it is: it neither cuts other" << endl
+         << "lines, nor is cut, nor counts towards its contig's strands.  -q, -b and -i are those of the line filter that" << endl
+         << "follows in cactus, so that a line it is about to drop does not cost another line its alignment.  The CIGARs must" << endl
+         << "tell matches from mismatches (= and X): M counts as a match.  An option of a step that was not asked for is an" << endl
+         << "error.  The input is read more than once, so it must be a file.  Lines come out in input order." << endl;
+}
+
+int main(int argc, char** argv) {
+    check_stdout_at_exit();
+
+    Params P;
+    DivParams D;
+    bool do_one_to_one = false, do_divergent = false;
+    // the first option given of each step, to say so when the step was not asked for
+    string one_to_one_opt, divergent_opt;
+    string tmp_dir;
+    enum { ONE_TO_ONE_BIN = 1000, ONE_TO_ONE_LOG, DIVERGENT_BIN, DIVERGENT_LOG, OLD_BIN, OLD_LOG };
+    int c;
+    optind = 1;
+    while (true) {
+        static const struct option long_options[] = {
+            {"help", no_argument, 0, 'h'},
+            {"one-to-one", no_argument, 0, '1'},
+            {"divergent", no_argument, 0, '2'},
+            {"ref", required_argument, 0, 'r'},
+            {"target-prefix", required_argument, 0, 't'},
+            {"min-mapq", required_argument, 0, 'q'},
+            {"min-block-length", required_argument, 0, 'b'},
+            {"min-identity", required_argument, 0, 'i'},
+            {"margin", required_argument, 0, 'g'},
+            {"pad", required_argument, 0, 'p'},
+            {"min-aligned", required_argument, 0, 'a'},
+            {"window", required_argument, 0, 'w'},
+            {"one-to-one-bin", required_argument, 0, ONE_TO_ONE_BIN},
+            {"one-to-one-log", required_argument, 0, ONE_TO_ONE_LOG},
+            {"min-rate", required_argument, 0, 'm'},
+            {"max-distance", required_argument, 0, 'd'},
+            {"bin-rate", required_argument, 0, 'x'},
+            {"min-bins", required_argument, 0, 'n'},
+            {"min-strand-matches", required_argument, 0, 's'},
+            {"min-piece", required_argument, 0, 'k'},
+            {"divergent-bin", required_argument, 0, DIVERGENT_BIN},
+            {"divergent-log", required_argument, 0, DIVERGENT_LOG},
+            {"tmp-dir", required_argument, 0, 'T'},
+            // paf-one-to-one's, which getopt would otherwise read as short for --bin-rate and --one-to-one-log
+            {"bin", required_argument, 0, OLD_BIN},
+            {"log", required_argument, 0, OLD_LOG},
+            {0, 0, 0, 0}
+        };
+        int option_index = -1;
+        c = getopt_long(argc, argv, "h12r:t:q:b:i:g:p:a:w:m:d:x:n:s:k:T:", long_options, &option_index);
+        if (c == -1) {
+            break;
+        }
+        string name = option_index >= 0 ? string("--") + long_options[option_index].name : string("-") + (char)c;
+        if (strchr("gpaw", c) != nullptr || c == ONE_TO_ONE_BIN || c == ONE_TO_ONE_LOG) {
+            one_to_one_opt = one_to_one_opt.empty() ? name : one_to_one_opt;
+        } else if (strchr("mdxnsk", c) != nullptr || c == DIVERGENT_BIN || c == DIVERGENT_LOG) {
+            divergent_opt = divergent_opt.empty() ? name : divergent_opt;
+        }
+        try {
+            switch (c) {
+            case '1': do_one_to_one = true; break;
+            case '2': do_divergent = true; break;
+            case 'r': P.refs.push_back(optarg); break;
+            case 't': P.target_prefix = optarg; break;
+            case 'q': P.min_mapq = stol(optarg); break;
+            case 'b': P.min_block = stol(optarg); break;
+            case 'i': P.min_ident = stod(optarg); break;
+            case 'g': P.margin = stod(optarg); break;
+            case 'p': P.pad = stol(optarg); break;
+            case 'a': P.min_aligned = stol(optarg); break;
+            case 'w': P.window = stol(optarg); break;
+            case ONE_TO_ONE_BIN: P.o2o_bin = stol(optarg); break;
+            case ONE_TO_ONE_LOG: P.o2o_log_path = optarg; break;
+            case 'm': D.min_rate = stod(optarg); break;
+            case 'd': D.max_distance = stol(optarg); break;
+            case 'x': D.bin_rate = stod(optarg); break;
+            case 'n': D.min_bins = stol(optarg); break;
+            case 's': D.min_strand_matches = stol(optarg); break;
+            case 'k': D.min_piece = stol(optarg); break;
+            case DIVERGENT_BIN: D.bin = stol(optarg); break;
+            case DIVERGENT_LOG: D.log_path = optarg; break;
+            case 'T': tmp_dir = optarg; break;
+            case OLD_BIN: die("each step has its own bin: --one-to-one-bin or --divergent-bin");
+            case OLD_LOG: die("each step has its own log: --one-to-one-log or --divergent-log");
+            case 'h':
+            case '?':
+                help(argv);
+                exit(1);
+            default:
+                abort();
+            }
+        } catch (const exception&) {
+            die("cannot read the value of " + name + ": " + optarg);
+        }
+    }
+    if (optind != argc - 1) {
+        help(argv);
+        return 1;
+    }
+    if (!do_one_to_one && !do_divergent) {
+        die("ask for a step: --one-to-one, --divergent or both");
+    }
+    if (!do_one_to_one && !one_to_one_opt.empty()) {
+        die(one_to_one_opt + " is an option of --one-to-one, which was not asked for");
+    }
+    if (!do_divergent && !divergent_opt.empty()) {
+        die(divergent_opt + " is an option of --divergent, which was not asked for");
+    }
+    if (P.margin < 0 || P.pad < 0 || P.min_aligned < 1 || P.window < 1 || P.o2o_bin < 1) {
+        die("--margin and --pad cannot be negative, and --min-aligned, --window and --one-to-one-bin must be at least 1");
+    }
+    if (D.min_rate < 0 || D.bin_rate < 0 || D.max_distance < 0 || D.bin < 1 || D.min_bins < 1 || D.min_piece < 1) {
+        die("--min-rate, --bin-rate and --max-distance cannot be negative, and --divergent-bin, --min-bins and --min-piece "
+            "must be at least 1");
+    }
+    string paf_path = argv[optind];
+    if (paf_path == "-") {
+        die("the input is read more than once and so cannot be standard input");
+    }
+
+    int64_t m_columns = 0;
+    if (do_one_to_one && do_divergent) {
+        // --one-to-one into a file beside the input, and --divergent on that
+        if (tmp_dir.empty()) {
+            size_t slash = paf_path.rfind('/');
+            tmp_dir = slash == string::npos ? "." : (slash == 0 ? "/" : paf_path.substr(0, slash));
+        }
+        string tmp_template = tmp_dir + "/paf-unalign.XXXXXX";
+        if (tmp_template.length() >= sizeof(tmp_path)) {
+            die("the path of --tmp-dir is too long");
+        }
+        strcpy(tmp_path, tmp_template.c_str());
+        int tmp_fd = mkstemp(tmp_path);
+        if (tmp_fd < 0) {
+            tmp_path[0] = '\0';
+            die("unable to create a file in " + tmp_dir + " for the PAF between the two steps (see --tmp-dir)");
+        }
+        close(tmp_fd);
+        atexit(remove_tmp);
+        signal(SIGINT, on_signal);
+        signal(SIGTERM, on_signal);
+        {
+            ofstream between(tmp_path);
+            if (!between) {
+                die(string("unable to write ") + tmp_path);
+            }
+            m_columns = one_to_one(P, paf_path, between);
+            between.close();
+            if (between.fail()) {
+                die(string("failed to write ") + tmp_path + ", the PAF between the two steps (see --tmp-dir)");
+            }
+        }
+        DIE_NOTE = " (of the PAF as --one-to-one left it)";
+        unalign_divergent(D, P, tmp_path, cout);
+        DIE_NOTE = "";
+        remove_tmp();
+    } else if (do_one_to_one) {
+        m_columns = one_to_one(P, paf_path, cout);
+    } else {
+        m_columns = unalign_divergent(D, P, paf_path, cout);
+    }
     if (m_columns > 0) {
         cerr << "[" << PROG << "] warning: " << m_columns << " aligned columns of the lines taking part are M operations, which do not "
              << "say whether they match: they count as matches, so lines without =/X operations cannot be judged" << endl;
