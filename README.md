@@ -119,7 +119,8 @@ span, widened, out of every record that lost an overlap.  Those options are no l
 Cuts out of a PAF's lines, exactly, by CIGAR, the stretches that should not be aligned where they are, and keeps the
 rest of each line.  It has two steps, and at least one must be asked for.  With both, `--one-to-one` runs first and
 `--divergent` judges the lines as it leaves them, whatever order the options are given in.  (`--one-to-one` alone is
-what `paf-one-to-one` was.)
+what `paf-one-to-one` was.)  A third step, `--rehome`, goes with `--divergent` and adds lines: the alignments that the
+stretches it cut should have had.
 
 **`--one-to-one`.**  [gaffilter](#gaffilter) resolves alignments that claim the same stretch of a *query*.  This step
 does the same for the *target*, one haplotype at a time: a haplotype (a query name up to its first `|`, so the event
@@ -143,7 +144,7 @@ best rate and the line that had it.
 the repeats.  A contig that carries it then has its repeat arms aligned on the forward strand, each to the copy of
 the repeat it does not come from, at the divergence between the two copies: a stretch of dense mismatches next to
 the inverted alignment.  Those bases are not homologous to what they are aligned to, and a graph built from the PAF
-turns them into false variation.  This step cuts them out.  It does not find where they do belong.
+turns them into false variation.  This step cuts them out.  It does not find where they do belong: `--rehome` does.
 
 Everything is measured along the query, one contig (column 1) and one strand at a time:
 
@@ -160,17 +161,66 @@ genes, for one).  What is left of a cut line is written as in the other step, ex
 `--min-piece` (50) aligned bases is dropped.  `--divergent-log FILE` logs every stretch found, cut or not, with its
 counts and its distance to the minority strand.
 
-**Both steps.**  The CIGARs must tell matches from mismatches (`=` and `X`, as `minigraph -c` writes them): `M`
+**`--rehome`.**  The arm of an inverted repeat that `--divergent` cut belongs on the other copy of the repeat, on the
+other strand: there it is the continuation, into the repeat, of the inverted alignment beside it.  This step, which
+runs after `--divergent` in the same run, puts it there.  It needs the sequences: the graph (`--graph`, an rGFA,
+gzipped or not), whose rank-0 segments (`SR:i:0`) spell the reference contigs (`SN:Z:`) at their offsets (`SO:i:`); the
+queries (`--seqfile`, lines of an event and its FASTA file, gzipped or not, as in a cactus seqfile, for the queries
+`EVENT|*` or `id=EVENT|*`); and `--minimap2`, the binary, which has no default.  The targets of the PAF are the graph's
+segments, by their names less `--target-prefix`.  For each stretch that was cut:
+
+1. its sequence is mapped to a reference contig with `minimap2 -c --eqx -x asm20 --secondary=yes -N 50 -p 0.3`.  It is
+   mapped to every reference contig on which its contig has a line that a hit could continue (next), and to none if
+   there is no such line, so a PAF and a graph of many reference contigs need nothing more than one of one;
+2. a hit is a candidate if it is on the strand opposite to the stretch's and continues a line of its contig: one on a
+   rank-0 segment of that reference contig, on the hit's strand, with at least `--rehome-min-matches` (that of
+   `--min-strand-matches`, 1000) matching bases, within `--rehome-distance` (that of `--max-distance`, 100 kb) of the
+   hit on the contig, and on the hit's diagonal to within `--rehome-tolerance` (1000) bases and
+   `--rehome-gap-tolerance` (0.05) of the query bases between the two;
+3. the hit is cut down to where it is clearly better than what was cut: its bins that `--divergent` would flag are
+   dropped (`--rehome-bin`, `--rehome-bin-rate`: those of `--divergent`), and a run of the others is kept if it has at
+   least `--rehome-min-keep` (500) aligned bases, at a mismatch rate of at most `--rehome-max-ratio` (0.5) of the
+   stretch's and at least `--rehome-min-gain` (0.01) under it;
+4. the lines that are there win: what the haplotype already covers of the reference contig is cut out of it, and then
+   what the contig already has aligned of the query, so that the PAF stays as one-to-one as it was;
+5. what is left, in pieces of at least `--rehome-min-piece` (that of `--min-piece`, 50) aligned bases, is written as
+   lines on the rank-0 segments, one per segment, with the MAPQ and the tags of the line it continues, so that the
+   line filter that follows treats them as lines of that line's record.
+
+The stretches are taken largest first, so that of two that want the same target the larger has it.  A stretch with no
+such hit stays un-aligned.  The new lines are written after all the others, in that order, and every one of them is
+checked against the two sequences first.
+
+What becomes of a stretch depends on the stretch, on the other lines of its haplotype and on the graph, and on nothing
+else in the run: not on the other haplotypes, on the order of the lines of the PAF, the seqfile or the graph, or on
+the threads.  minimap2 breaks its own ties by the name of the query (among them, which hits it keeps of more than
+`-N 50`), so each stretch is given to it under a name of its own, `CONTIG:START-END:STRAND`.  Stretches with as many
+aligned bases as each other are taken by contig name, strand (forward first) and position; the hits of a stretch that
+are as good as each other (`=` less `X`) by the name of the reference contig, then their reference and query
+positions and their CIGAR; and of the lines a hit could continue that are as near it as each other, the first by
+query and reference position.  (The hits themselves are minimap2's, and can differ from one version of it to
+another.)  `--rehome-log FILE` logs every stretch that was cut with what became of it:
+the reference contigs it was mapped to, its hits on the other strand, and the aligned bases that continued a line,
+were good enough, and were written.  Only the FASTA files of haplotypes with a stretch to map are read, and only the
+stretches are kept of them; a FASTA record is named as its query, or as what follows the `|` of it.  The graph is read
+twice, the second time for the sequences of the reference contigs that are mapped to.  `--threads` are minimap2's,
+and the FASTA files'.
+
+**All steps.**  The CIGARs must tell matches from mismatches (`=` and `X`, as `minigraph -c` writes them): `M`
 counts as a match.  `-r NAME` leaves the lines of queries `NAME|*` and `id=NAME|*` alone (the reference).  `-t PREFIX`
 limits the lines that take part to those on targets whose names start with it, and `-q`, `-b` and `-i` to those the
 line filter that follows in cactus (`minMAPQ`, `minGAFBlockLength`, `minIdentity`) will keep; a line that does not
-take part, or has no CIGAR, is written as it is: it neither cuts nor is cut, nor counts towards its contig's strands.
+take part, or has no CIGAR, is written as it is: it neither cuts nor is cut, nor counts towards its contig's strands,
+nor is it a line that `--rehome` continues, or leaves its target and its query to.
 
 The input is read more than once, so it must be a file.  Lines come out in input order.  With both steps, the PAF
-between them is written beside the input (`--tmp-dir` to put it elsewhere) and removed.
+between them is written beside the input (`--tmp-dir` to put it elsewhere) and removed, as are the files that
+`--rehome` gives minimap2: a reference contig at a time, and the stretches mapped to it.
 
 ```
 paf-unalign graphmap.paf --one-to-one --divergent -r CHM13 -t 'id=_MINIGRAPH_|' > out.paf
+paf-unalign graphmap.paf --one-to-one --divergent -r CHM13 -t 'id=_MINIGRAPH_|' \
+    --rehome --graph minigraph.gfa.gz --seqfile seqfile.txt --minimap2 $(which minimap2) --threads 8 > out.paf
 ```
 
 ### paf2lastz

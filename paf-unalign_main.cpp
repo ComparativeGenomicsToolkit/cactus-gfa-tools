@@ -1,7 +1,9 @@
 /*
  * paf-unalign: cut out of a PAF's lines, by CIGAR, the stretches that should not be aligned where they
  * are, and keep the rest of each line.  There are two steps, and either or both can be asked for; with
- * both, --one-to-one runs first and --divergent judges the lines as it leaves them.
+ * both, --one-to-one runs first and --divergent judges the lines as it leaves them.  A third step,
+ * --rehome, goes with --divergent and adds lines: the alignments that the stretches it cut should have
+ * had (unalign_rehome.cpp).
  *
  * --one-to-one: make a PAF one-to-one in target space, haplotype by haplotype.
  *
@@ -55,6 +57,7 @@
 #include <cassert>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -62,6 +65,7 @@
 #include <stdexcept>
 
 #include "pafcoverage.hpp"
+#include "unalign_rehome.hpp"
 
 using namespace std;
 
@@ -868,8 +872,9 @@ struct Stretch {
     int64_t a, b;       // query interval, in whole bins
 };
 
-/* the divergent-stretch step: paf_path to out.  Returns the M columns of the lines it judged */
-static int64_t unalign_divergent(const DivParams& D, const Params& P, const string& paf_path, ostream& out) {
+/* the divergent-stretch step: paf_path to out.  Returns the M columns of the lines it judged.  The
+   re-homing step, if there is one, is told the stretches that are cut and which lines take part */
+static int64_t unalign_divergent(const DivParams& D, const Params& P, const string& paf_path, ostream& out, Rehome* rehome) {
     // ---- pass 1: where every line is, and which contig it belongs to ----
     ifstream paf(paf_path);
     if (!paf) {
@@ -1070,6 +1075,9 @@ static int64_t unalign_divergent(const DivParams& D, const Params& P, const stri
                     if (cut) {
                         cuts[((uint64_t)k << 1) | (uint64_t)s].push_back({a, b});
                         contig_cut = true;
+                        if (rehome != nullptr) {
+                            rehome->stretch(contig_names[k], contig_len, s, a, b, run_aligned, run_x, on_minority, dist);
+                        }
                         aligned_cut += run_aligned;
                         ++(on_minority ? stretches_minority : stretches_beside);
                     } else {
@@ -1127,6 +1135,9 @@ static int64_t unalign_divergent(const DivParams& D, const Params& P, const stri
     for (size_t i = 0; i < rows.size(); ++i) {
         if (!getline(paf, line) || line.length() != rows[i].length) {
             die(paf_path + " changed while it was being read");
+        }
+        if (rehome != nullptr) {
+            rehome->next_line(rows[i].contig != NO_CONTIG);
         }
         const vector<Stretch>* stretch_list = nullptr;
         if (rows[i].contig != NO_CONTIG && !cuts.empty()) {
@@ -1303,20 +1314,35 @@ static int64_t unalign_divergent(const DivParams& D, const Params& P, const stri
     return m_columns;
 }
 
-// the PAF between the two steps, removed however the run ends
+// the PAF between the two steps, and the directory of the re-homing step with what it may hold, removed
+// however the run ends
 static char tmp_path[4096] = "";
+static char rehome_dir[4096] = "";
+static char rehome_files[REHOME_TMP_FILE_COUNT][4096 + 16];
+
+static void remove_rehome_dir() {
+    if (rehome_dir[0]) {
+        for (int f = 0; f < REHOME_TMP_FILE_COUNT; ++f) {
+            unlink(rehome_files[f]);
+        }
+        rmdir(rehome_dir);
+    }
+}
 
 static void remove_tmp() {
     if (tmp_path[0]) {
         unlink(tmp_path);
         tmp_path[0] = '\0';
     }
+    remove_rehome_dir();
+    rehome_dir[0] = '\0';
 }
 
 static void on_signal(int sig) {
     if (tmp_path[0]) {
         unlink(tmp_path);
     }
+    remove_rehome_dir();
     _exit(128 + sig);
 }
 
@@ -1324,7 +1350,8 @@ static void help(char** argv) {
     cerr << "usage: " << argv[0] << " [options] <paf> > output.paf" << endl
          << "Cut out of a PAF's lines, by CIGAR, the stretches that should not be aligned where they are, and keep the rest" << endl
          << "of each line.  There are two steps, and at least one must be asked for.  With both, --one-to-one runs first and" << endl
-         << "--divergent judges the lines as it leaves them, whatever order the options are given in." << endl
+         << "--divergent judges the lines as it leaves them, whatever order the options are given in.  A third step, --rehome," << endl
+         << "goes with --divergent, and adds lines." << endl
          << endl
          << "steps:" << endl
          << "    -1, --one-to-one             Make each haplotype one-to-one in target space.  A haplotype is a query name up" << endl
@@ -1337,6 +1364,12 @@ static void help(char** argv) {
          << "                                 at a mismatch rate of at least --bin-rate, and --min-rate together.  It is cut" << endl
          << "                                 when it is on the contig's minority strand (the one with fewer matching bases," << endl
          << "                                 column 10), or within --max-distance of a line on it" << endl
+         << "    -3, --rehome                 With --divergent: give the stretches it cut the alignment they should have had." << endl
+         << "                                 Each is mapped with minimap2 to the reference contig that the graph's rank-0" << endl
+         << "                                 segments spell, and a hit on the other strand that continues a neighbouring" << endl
+         << "                                 line of that strand, where it is clearly better than what was cut and neither" << endl
+         << "                                 its target nor its query is aligned already, is written as new lines on the" << endl
+         << "                                 rank-0 segments, after all the others.  Needs --graph, --seqfile and --minimap2" << endl
          << endl
          << "lines that take part, in both steps:" << endl
          << "    -r, --ref NAME               Never cut the lines of queries NAME|* or id=NAME|* (may be repeated)" << endl
@@ -1371,16 +1404,56 @@ static void help(char** argv) {
          << "        --divergent-bin N        Query bin the mismatches are counted in [500]" << endl
          << "        --divergent-log FILE     Write one line per stretch found to FILE, cut or not" << endl
          << endl
+         << "--rehome options:" << endl
+         << "    -G, --graph FILE             The rGFA that the targets are segments of, by their names less --target-prefix" << endl
+         << "                                 (may be gzipped).  Its segments of rank 0 (SR:i:0), each at its offset (SO:i:)," << endl
+         << "                                 spell the reference contigs (SN:Z:), and a stretch is mapped to every one of" << endl
+         << "                                 them that has a line its hits could continue" << endl
+         << "    -S, --seqfile FILE           The queries' sequences: lines of EVENT and a FASTA file (may be gzipped), as in" << endl
+         << "                                 a cactus seqfile, for the queries EVENT|* and id=EVENT|*.  A record is named as" << endl
+         << "                                 its query, or as what follows the '|'.  Only the files of events with a stretch" << endl
+         << "                                 to map are read, and of those only the stretches are kept" << endl
+         << "    -M, --minimap2 PATH          The minimap2 binary; there is no PATH default" << endl
+         << "    -j, --threads N              Threads for minimap2, and for reading the FASTA files [1]" << endl
+         << "        --rehome-distance N      A hit continues a line of its strand that is within this many query bases" << endl
+         << "                                 of it [--max-distance]," << endl
+         << "        --rehome-min-matches N   has at least this many matching bases (column 10) [--min-strand-matches]," << endl
+         << "        --rehome-tolerance N     and whose diagonal is within this many bases of the hit's [1000]," << endl
+         << "        --rehome-gap-tolerance F and this many more for each query base between the two [0.05]" << endl
+         << "        --rehome-bin N           Query bin of the hit that is dropped when --divergent would flag it" << endl
+         << "                                 [--divergent-bin]," << endl
+         << "        --rehome-bin-rate F      at this mismatch rate [--bin-rate]" << endl
+         << "        --rehome-min-keep N      Fewest aligned bases of a run of bins that were not dropped [500]," << endl
+         << "        --rehome-max-ratio F     whose mismatch rate may be at most this fraction of the stretch's [0.5]," << endl
+         << "        --rehome-min-gain F      and at least this much under it [0.01]" << endl
+         << "        --rehome-min-piece N     Fewest aligned bases of what is written, once what the haplotype has aligned" << endl
+         << "                                 already, in the target or in the query, is cut out of it [--min-piece]" << endl
+         << "        --rehome-preset STR      minimap2 preset [asm20]" << endl
+         << "        --rehome-minimap2-args STR" << endl
+         << "                                 More minimap2 arguments, after -c --eqx --secondary=yes -N 50 -p 0.3 [none]" << endl
+         << "        --rehome-log FILE        Write one line per stretch that was cut to FILE, with what became of it" << endl
+         << endl
          << "general options:" << endl
-         << "    -T, --tmp-dir DIR            With both steps, where the PAF between them is written, and removed" << endl
-         << "                                 [the directory of <paf>]" << endl
+         << "    -T, --tmp-dir DIR            Where the PAF between --one-to-one and --divergent, and the files that --rehome" << endl
+         << "                                 gives minimap2, are written, and removed [the directory of <paf>]" << endl
          << "    -h, --help                   Print this" << endl
          << endl
          << "A line that does not take part (-t, -q, -b, -i, or no cg:Z: tag) is written as it is: it neither cuts other" << endl
-         << "lines, nor is cut, nor counts towards its contig's strands.  -q, -b and -i are those of the line filter that" << endl
-         << "follows in cactus, so that a line it is about to drop does not cost another line its alignment.  The CIGARs must" << endl
-         << "tell matches from mismatches (= and X): M counts as a match.  An option of a step that was not asked for is an" << endl
-         << "error.  The input is read more than once, so it must be a file.  Lines come out in input order." << endl;
+         << "lines, nor is cut, nor counts towards its contig's strands, nor is a line that --rehome continues or leaves" << endl
+         << "its target and its query to.  -q, -b and -i are those of the line filter that follows in cactus, so that a line" << endl
+         << "it is about to drop does not cost another line its alignment.  The CIGARs must tell matches from mismatches" << endl
+         << "(= and X): M counts as a match.  An option of a step that was not asked for is an error.  The input is read" << endl
+         << "more than once, so it must be a file.  Lines come out in input order, and the lines that --rehome adds after" << endl
+         << "them: the largest stretch's first." << endl;
+}
+
+// an option of the re-homing step that, left out, is the divergent step's: -1 until it is given
+template <typename T>
+static T not_negative(T value) {
+    if (value < 0) {
+        throw invalid_argument("negative");
+    }
+    return value;
 }
 
 int main(int argc, char** argv) {
@@ -1388,11 +1461,17 @@ int main(int argc, char** argv) {
 
     Params P;
     DivParams D;
-    bool do_one_to_one = false, do_divergent = false;
+    RehomeParams R;
+    // those of the re-homing step that are the divergent step's unless they are given
+    R.max_distance = R.min_matches = R.bin = R.min_piece = -1;
+    R.bin_rate = -1;
+    bool do_one_to_one = false, do_divergent = false, do_rehome = false;
     // the first option given of each step, to say so when the step was not asked for
-    string one_to_one_opt, divergent_opt;
+    string one_to_one_opt, divergent_opt, rehome_opt;
     string tmp_dir;
-    enum { ONE_TO_ONE_BIN = 1000, ONE_TO_ONE_LOG, DIVERGENT_BIN, DIVERGENT_LOG, OLD_BIN, OLD_LOG };
+    enum { ONE_TO_ONE_BIN = 1000, ONE_TO_ONE_LOG, DIVERGENT_BIN, DIVERGENT_LOG, OLD_BIN, OLD_LOG,
+           REHOME_DISTANCE, REHOME_MIN_MATCHES, REHOME_TOLERANCE, REHOME_GAP_TOLERANCE, REHOME_BIN, REHOME_BIN_RATE, REHOME_MIN_KEEP,
+           REHOME_MAX_RATIO, REHOME_MIN_GAIN, REHOME_MIN_PIECE, REHOME_PRESET, REHOME_MINIMAP2_ARGS, REHOME_LOG };
     int c;
     optind = 1;
     while (true) {
@@ -1419,6 +1498,24 @@ int main(int argc, char** argv) {
             {"min-piece", required_argument, 0, 'k'},
             {"divergent-bin", required_argument, 0, DIVERGENT_BIN},
             {"divergent-log", required_argument, 0, DIVERGENT_LOG},
+            {"rehome", no_argument, 0, '3'},
+            {"graph", required_argument, 0, 'G'},
+            {"seqfile", required_argument, 0, 'S'},
+            {"minimap2", required_argument, 0, 'M'},
+            {"threads", required_argument, 0, 'j'},
+            {"rehome-distance", required_argument, 0, REHOME_DISTANCE},
+            {"rehome-min-matches", required_argument, 0, REHOME_MIN_MATCHES},
+            {"rehome-tolerance", required_argument, 0, REHOME_TOLERANCE},
+            {"rehome-gap-tolerance", required_argument, 0, REHOME_GAP_TOLERANCE},
+            {"rehome-bin", required_argument, 0, REHOME_BIN},
+            {"rehome-bin-rate", required_argument, 0, REHOME_BIN_RATE},
+            {"rehome-min-keep", required_argument, 0, REHOME_MIN_KEEP},
+            {"rehome-max-ratio", required_argument, 0, REHOME_MAX_RATIO},
+            {"rehome-min-gain", required_argument, 0, REHOME_MIN_GAIN},
+            {"rehome-min-piece", required_argument, 0, REHOME_MIN_PIECE},
+            {"rehome-preset", required_argument, 0, REHOME_PRESET},
+            {"rehome-minimap2-args", required_argument, 0, REHOME_MINIMAP2_ARGS},
+            {"rehome-log", required_argument, 0, REHOME_LOG},
             {"tmp-dir", required_argument, 0, 'T'},
             // paf-one-to-one's, which getopt would otherwise read as short for --bin-rate and --one-to-one-log
             {"bin", required_argument, 0, OLD_BIN},
@@ -1426,7 +1523,7 @@ int main(int argc, char** argv) {
             {0, 0, 0, 0}
         };
         int option_index = -1;
-        c = getopt_long(argc, argv, "h12r:t:q:b:i:g:p:a:w:m:d:x:n:s:k:T:", long_options, &option_index);
+        c = getopt_long(argc, argv, "h123r:t:q:b:i:g:p:a:w:m:d:x:n:s:k:G:S:M:j:T:", long_options, &option_index);
         if (c == -1) {
             break;
         }
@@ -1435,6 +1532,8 @@ int main(int argc, char** argv) {
             one_to_one_opt = one_to_one_opt.empty() ? name : one_to_one_opt;
         } else if (strchr("mdxnsk", c) != nullptr || c == DIVERGENT_BIN || c == DIVERGENT_LOG) {
             divergent_opt = divergent_opt.empty() ? name : divergent_opt;
+        } else if (strchr("GSMj", c) != nullptr || (c >= REHOME_DISTANCE && c <= REHOME_LOG)) {
+            rehome_opt = rehome_opt.empty() ? name : rehome_opt;
         }
         try {
             switch (c) {
@@ -1459,6 +1558,24 @@ int main(int argc, char** argv) {
             case 'k': D.min_piece = stol(optarg); break;
             case DIVERGENT_BIN: D.bin = stol(optarg); break;
             case DIVERGENT_LOG: D.log_path = optarg; break;
+            case '3': do_rehome = true; break;
+            case 'G': R.graph_path = optarg; break;
+            case 'S': R.seqfile_path = optarg; break;
+            case 'M': R.minimap2 = optarg; break;
+            case 'j': R.threads = stol(optarg); break;
+            case REHOME_DISTANCE: R.max_distance = not_negative(stol(optarg)); break;
+            case REHOME_MIN_MATCHES: R.min_matches = not_negative(stol(optarg)); break;
+            case REHOME_TOLERANCE: R.tolerance = stol(optarg); break;
+            case REHOME_GAP_TOLERANCE: R.gap_tolerance = stod(optarg); break;
+            case REHOME_BIN: R.bin = not_negative(stol(optarg)); break;
+            case REHOME_BIN_RATE: R.bin_rate = not_negative(stod(optarg)); break;
+            case REHOME_MIN_KEEP: R.min_keep = stol(optarg); break;
+            case REHOME_MAX_RATIO: R.max_ratio = stod(optarg); break;
+            case REHOME_MIN_GAIN: R.min_gain = stod(optarg); break;
+            case REHOME_MIN_PIECE: R.min_piece = not_negative(stol(optarg)); break;
+            case REHOME_PRESET: R.preset = optarg; break;
+            case REHOME_MINIMAP2_ARGS: R.minimap2_args = optarg; break;
+            case REHOME_LOG: R.log_path = optarg; break;
             case 'T': tmp_dir = optarg; break;
             case OLD_BIN: die("each step has its own bin: --one-to-one-bin or --divergent-bin");
             case OLD_LOG: die("each step has its own log: --one-to-one-log or --divergent-log");
@@ -1477,7 +1594,7 @@ int main(int argc, char** argv) {
         help(argv);
         return 1;
     }
-    if (!do_one_to_one && !do_divergent) {
+    if (!do_one_to_one && !do_divergent && !do_rehome) {
         die("ask for a step: --one-to-one, --divergent or both");
     }
     if (!do_one_to_one && !one_to_one_opt.empty()) {
@@ -1486,6 +1603,12 @@ int main(int argc, char** argv) {
     if (!do_divergent && !divergent_opt.empty()) {
         die(divergent_opt + " is an option of --divergent, which was not asked for");
     }
+    if (!do_rehome && !rehome_opt.empty()) {
+        die(rehome_opt + " is an option of --rehome, which was not asked for");
+    }
+    if (do_rehome && !do_divergent) {
+        die("--rehome gives the stretches that --divergent cuts their alignments back, and needs it");
+    }
     if (P.margin < 0 || P.pad < 0 || P.min_aligned < 1 || P.window < 1 || P.o2o_bin < 1) {
         die("--margin and --pad cannot be negative, and --min-aligned, --window and --one-to-one-bin must be at least 1");
     }
@@ -1493,18 +1616,83 @@ int main(int argc, char** argv) {
         die("--min-rate, --bin-rate and --max-distance cannot be negative, and --divergent-bin, --min-bins and --min-piece "
             "must be at least 1");
     }
+    if (do_rehome) {
+        if (R.graph_path.empty() || R.seqfile_path.empty() || R.minimap2.empty()) {
+            die("--rehome needs --graph, --seqfile and --minimap2 (there is no PATH default)");
+        }
+        R.max_distance = R.max_distance < 0 ? D.max_distance : R.max_distance;
+        R.min_matches = R.min_matches < 0 ? D.min_strand_matches : R.min_matches;
+        R.bin = R.bin < 0 ? D.bin : R.bin;
+        R.bin_rate = R.bin_rate < 0 ? D.bin_rate : R.bin_rate;
+        R.min_piece = R.min_piece < 0 ? D.min_piece : R.min_piece;
+        if (R.tolerance < 0 || R.gap_tolerance < 0 || R.min_keep < 0 || R.max_ratio < 0 || R.min_gain < 0) {
+            die("--rehome-tolerance, --rehome-gap-tolerance, --rehome-min-keep, --rehome-max-ratio and --rehome-min-gain cannot be negative");
+        }
+        if (R.threads < 1 || R.bin < 1 || R.min_piece < 1) {
+            die("--threads, --rehome-bin and --rehome-min-piece must be at least 1");
+        }
+        R.target_prefix = P.target_prefix;
+    }
     string paf_path = argv[optind];
     if (paf_path == "-") {
         die("the input is read more than once and so cannot be standard input");
     }
+    if (tmp_dir.empty()) {
+        size_t slash = paf_path.rfind('/');
+        tmp_dir = slash == string::npos ? "." : (slash == 0 ? "/" : paf_path.substr(0, slash));
+    }
+    bool watching = false;
+    auto watch_tmp = [&]() {
+        if (!watching) {
+            atexit(remove_tmp);
+            signal(SIGINT, on_signal);
+            signal(SIGTERM, on_signal);
+            watching = true;
+        }
+    };
+
+    // the re-homing step reads its graph and tries its minimap2 before anything is written
+    unique_ptr<Rehome> rehome;
+    if (do_rehome) {
+        string dir_template = tmp_dir + "/paf-unalign.XXXXXX";
+        if (dir_template.length() >= sizeof(rehome_dir)) {
+            die("the path of --tmp-dir is too long");
+        }
+        strcpy(rehome_dir, dir_template.c_str());
+        if (mkdtemp(rehome_dir) == nullptr) {
+            rehome_dir[0] = '\0';
+            die("unable to create a directory in " + tmp_dir + " for the files that --rehome gives minimap2 (see --tmp-dir)");
+        }
+        for (int f = 0; f < REHOME_TMP_FILE_COUNT; ++f) {
+            snprintf(rehome_files[f], sizeof(rehome_files[f]), "%s/%s", rehome_dir, REHOME_TMP_FILES[f]);
+        }
+        watch_tmp();
+        R.tmp_dir = rehome_dir;
+        try {
+            rehome.reset(new Rehome(R));
+        } catch (const exception& e) {
+            die(e.what());
+        }
+    }
+    // --divergent, and --rehome after it: the lines go through the re-homing step on their way out
+    auto divergent = [&](const string& path) {
+        if (rehome == nullptr) {
+            return unalign_divergent(D, P, path, cout, nullptr);
+        }
+        int64_t m = 0;
+        try {
+            m = unalign_divergent(D, P, path, rehome->through(cout), rehome.get());
+            DIE_NOTE = "";
+            rehome->finish(cout);
+        } catch (const exception& e) {
+            die(e.what());
+        }
+        return m;
+    };
 
     int64_t m_columns = 0;
     if (do_one_to_one && do_divergent) {
         // --one-to-one into a file beside the input, and --divergent on that
-        if (tmp_dir.empty()) {
-            size_t slash = paf_path.rfind('/');
-            tmp_dir = slash == string::npos ? "." : (slash == 0 ? "/" : paf_path.substr(0, slash));
-        }
         string tmp_template = tmp_dir + "/paf-unalign.XXXXXX";
         if (tmp_template.length() >= sizeof(tmp_path)) {
             die("the path of --tmp-dir is too long");
@@ -1516,9 +1704,7 @@ int main(int argc, char** argv) {
             die("unable to create a file in " + tmp_dir + " for the PAF between the two steps (see --tmp-dir)");
         }
         close(tmp_fd);
-        atexit(remove_tmp);
-        signal(SIGINT, on_signal);
-        signal(SIGTERM, on_signal);
+        watch_tmp();
         {
             ofstream between(tmp_path);
             if (!between) {
@@ -1531,13 +1717,13 @@ int main(int argc, char** argv) {
             }
         }
         DIE_NOTE = " (of the PAF as --one-to-one left it)";
-        unalign_divergent(D, P, tmp_path, cout);
+        divergent(tmp_path);
         DIE_NOTE = "";
         remove_tmp();
     } else if (do_one_to_one) {
         m_columns = one_to_one(P, paf_path, cout);
     } else {
-        m_columns = unalign_divergent(D, P, paf_path, cout);
+        m_columns = divergent(paf_path);
     }
     if (m_columns > 0) {
         cerr << "[" << PROG << "] warning: " << m_columns << " aligned columns of the lines taking part are M operations, which do not "

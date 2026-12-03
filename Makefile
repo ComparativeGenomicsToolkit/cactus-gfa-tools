@@ -118,8 +118,14 @@ gaf2unstable: gaf2unstable_main.o rgfa-split.o pafcoverage.o
 gaffilter: gaffilter_main.o gafkluge.hpp paf.hpp IntervalTree.h
 	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -o gaffilter gaffilter_main.cpp $(INC_FLAGS) $(LIB_FLAGS)
 
-paf-unalign: paf-unalign_main.cpp pafcoverage.hpp
-	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -o paf-unalign paf-unalign_main.cpp $(INC_FLAGS) $(LIB_FLAGS)
+paf-unalign: paf-unalign_main.o unalign_rehome.o
+	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -o paf-unalign paf-unalign_main.o unalign_rehome.o $(LDFLAGS) $(LIB_FLAGS)
+
+paf-unalign_main.o: paf-unalign_main.cpp unalign_rehome.hpp pafcoverage.hpp paf.hpp
+	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -c paf-unalign_main.cpp $(INC_FLAGS)
+
+unalign_rehome.o: unalign_rehome.cpp unalign_rehome.hpp zip_common.hpp
+	$(CXX) $(INCLUDE_FLAGS) $(CXXFLAGS) $(CPPFLAGS) -c unalign_rehome.cpp $(INC_FLAGS)
 
 # rgfa-zip: its objects build warning-clean with -Wall -Wextra.
 ZIP_OBJS = rgfa-zip_main.o zip_graph.o zip_site.o zip_report.o zip_align.o zip_edit.o zip_alt.o zip_gaf.o
@@ -155,4 +161,4 @@ pafmask_test:
 clean:
 	rm -rf mzgaf2paf main.o mzgaf2paf.o pafcoverage pafcoverage.o pafcoverage_main.o rgfa-split rgfa-split.o rgfa-split_main.o paf2lastz paf2lastz_main.o paf2lastz.o pafmask pafmask_main.o gaf2paf gaf2unstable gaffilter
 	rm -f rgfa-zip $(ZIP_OBJS) $(ZIP_OBJS:.o=.d)
-	rm -f paf-unalign paf-unalign.d
+	rm -f paf-unalign paf-unalign.d paf-unalign_main.o paf-unalign_main.d unalign_rehome.o unalign_rehome.d

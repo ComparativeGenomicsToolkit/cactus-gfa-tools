@@ -5,7 +5,17 @@ BASH_TAP_ROOT=./bash-tap
 
 PATH=../bin:$PATH
 
-plan tests 47
+# the --rehome step runs minimap2 (MINIMAP2, else the one on PATH): without one, its tests that need it are left out
+MM2=${MINIMAP2:-$(command -v minimap2)}
+if [ -n "$MM2" ] && ! "$MM2" --version > /dev/null 2>&1; then
+    MM2=
+fi
+if [ -n "$MM2" ]; then
+    plan tests 81
+else
+    plan tests 51
+    diag "no minimap2 (on PATH or in MINIMAP2): the tests of --rehome that map are left out"
+fi
 
 # one line per call: query q_start q_end strand t_start t_end mapq cigar [record-block-length]
 # (query length 1000000, target T of length 1000, matches and block length counted from the cigar)
@@ -308,5 +318,217 @@ is "$?,$(grep -c 'min-rate is an option of --divergent' ud.err)" "1,1" "as is an
 paf-unalign ud.paf --one-to-one --bin 10 > /dev/null 2> ud.err
 is "$?,$(grep -c 'each step has its own bin' ud.err)" "1,1" "and --bin, which each step has its own of"
 
+# the re-homing step
+
+# A reference contig chrA = A R1 M R2 B, where R2 is the reverse complement of R1 at 5% divergence: rank-0 segments s1 (A),
+# s2 (R1), s3 (M), s4 and s5 (R2, cut 1200 bp in) and s6 (B).  chrC is another like it, of segments t1 to t6.  s7 and s8 (a
+# copy of chrA's M) are not of rank 0, and s9 is a third reference contig.  The contig c1 of every haplotype carries the
+# inversion of R1 M R2, of chrA or for S6 of chrC, and is aligned as minigraph does it: M on the reverse strand, and each
+# arm forward on the copy it does not come from, at 5% (S5: one of them at 6.7%, and 1.7% from its own copy).  The arms
+# belong on the reverse strand, where c1 position p is at reference position 24000 - 1 - p.  S7's c1 also has a
+# reverse-strand line on chrC, which nothing of it belongs beside.  S8 has the contig twice, c1 and c2, which want the
+# same targets.
+# chrT = A F M X X B (segments w1 to w6) has the repeat X twice, one copy after the other, and F is its reverse complement
+# at 5%.  The contig c1 of T1 to T6 is A rc(X) rc(M) B, its rc(X) forward on F: it belongs on either X as well as on the
+# other, and the second is 1500 bp off the diagonal of M's line.
+# Writes rh.gfa, rh.paf, a FASTA file per haplotype with rh.seqfile, the same gzipped with their records named c1 and
+# rh.gz.seqfile, and the lines that should be added, rh.expect
+python3 - <<'EOF'
+import random, gzip, os, re
+random.seed(7)
+comp = {"A": "T", "C": "G", "G": "C", "T": "A"}
+def rc(s): return "".join(comp[c] for c in reversed(s))
+def rnd(n): return "".join(random.choice("ACGT") for _ in range(n))
+def mutate(s, every, at):
+    s = list(s)
+    for i in range(at, len(s), every): s[i] = {"A": "C", "C": "G", "G": "T", "T": "A"}[s[i]]
+    return "".join(s)
+seq_of = {}
+gfa = open("rh.gfa", "w")
+gfa.write("H\tVN:Z:1.0\n")
+# a reference contig, as its parts and its segments (name, offset, length)
+def reference(contig, s):
+    A, R1, M, B = rnd(6000), rnd(3000), rnd(6000), rnd(6000)
+    R2 = mutate(rc(R1), 20, 10)
+    ref = A + R1 + M + R2 + B
+    tiles = [(s + "1", 0, 6000), (s + "2", 6000, 3000), (s + "3", 9000, 6000), (s + "4", 15000, 1200), (s + "5", 16200, 1800), (s + "6", 18000, 6000)]
+    for name, so, n in tiles:
+        seq_of[name] = ref[so:so + n]
+        gfa.write("S\t%s\t%s\tLN:i:%d\tSN:Z:id=REF|%s\tSO:i:%d\tSR:i:0\n" % (name, seq_of[name], n, contig, so))
+    return (A, R1, M, R2, B), tiles
+chrA, chrC = reference("chrA", "s"), reference("chrC", "t")
+seq_of.update(s7=rnd(400), s8=chrA[0][2], s9=rnd(2000))
+tA, tM, tX, tB = rnd(4000), rnd(4000), rnd(1500), rnd(4000)
+for name, so, seq in (("w1", 0, tA), ("w2", 4000, mutate(rc(tX), 20, 10)), ("w3", 5500, tM), ("w4", 9500, tX), ("w5", 11000, tX), ("w6", 12500, tB)):
+    seq_of[name] = seq
+    gfa.write("S\t%s\t%s\tLN:i:%d\tSN:Z:id=REF|chrT\tSO:i:%d\tSR:i:0\n" % (name, seq, len(seq), so))
+gfa.write("S\ts7\t%s\tLN:i:400\tSN:Z:id=S3|c1\tSO:i:0\tSR:i:1\n" % seq_of["s7"])
+gfa.write("S\ts8\t%s\tLN:i:6000\tSN:Z:id=S4|c1\tSO:i:0\tSR:i:1\n" % seq_of["s8"])
+gfa.write("S\ts9\t%s\tLN:i:2000\tSN:Z:id=REF|chrB\tSO:i:0\tSR:i:0\n" % seq_of["s9"])
+gfa.write("L\ts1\t+\ts2\t+\t0M\tSR:i:0\n")
+gfa.close()
+# a line of q on segment t, its cigar read off the two sequences unless it is given
+def line(q, qseq, qs, qe, strand, t, ts, te, cigar=None):
+    if cigar is None:
+        ops = []
+        for x, y in zip(qseq[qs:qe] if strand == "+" else rc(qseq[qs:qe]), seq_of[t][ts:te]):
+            o = "=" if x == y else "X"
+            if ops and ops[-1][1] == o: ops[-1][0] += 1
+            else: ops.append([1, o])
+        cigar = "".join("%d%s" % (n, o) for n, o in ops)
+    matches = sum(int(n) for n, o in re.findall(r"(\d+)([=X])", cigar) if o == "=")
+    return "\t".join(map(str, [q, len(qseq), qs, qe, strand, "g|" + t, len(seq_of[t]), ts, te, matches, te - ts, 60, "tp:A:P", "gl:i:500000",
+                                "cg:Z:" + cigar]))
+paf = ["\t".join(map(str, ["id=REF|chrA", 24000, so, so + n, "+", "g|" + name, n, 0, n, n, n, 60, "cg:Z:%dM" % n])) for name, so, n in chrA[1]]
+expect = []
+fasta = {}
+for hap, contig in [(hap, "c1") for hap in ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8")] + [("S8", "c2")]:
+    (A, R1, M, R2, B), tiles = chrC if hap == "S6" else chrA
+    s = tiles[0][0][0]
+    c1 = A + (rc(R2) if hap != "S5" else mutate(rc(R2), 60, 30)) + rc(M) + rc(R1) + B
+    q = "id=%s|%s" % (hap, contig)
+    fasta.setdefault(hap, [("id=%s|c0" % hap, rnd(700))]).append((q, c1))
+    paf.append(line(q, c1, 0, 6000, "+", s + "1", 0, 6000))
+    paf.append(line(q, c1, 6000, 9000, "+", s + "2", 0, 3000))
+    paf.append(line(q, c1, 9000, 15000, "-", "s8" if hap == "S4" else s + "3", 0, 6000))
+    paf.append(line(q, c1, 15000, 16200, "+", s + "4", 0, 1200))
+    paf.append(line(q, c1, 16200, 18000, "+", s + "5", 0, 1800))
+    paf.append(line(q, c1, 18000, 24000, "+", s + "6", 0, 6000))
+    if hap == "S2": paf.append(line("id=S2|c2", "N" * 5000, 100, 600, "+", "s4", 500, 1000, "500="))
+    if hap == "S3": paf.append(line(q, c1, 7000, 7300, "-", "s7", 0, 300, "300="))
+    if hap == "S7": paf.append(line(q, c1, 20000, 22000, "-", "t3", 0, 2000, "2000="))
+    # c1 [qs, qe) where it belongs, a line per segment
+    def home(qs, qe):
+        for name, so, n in tiles:
+            a, b = max(24000 - qe, so), min(24000 - qs, so + n)
+            if a < b: expect.append(line(q, c1, 24000 - b, 24000 - a, "-", name, a - so, b - so))
+    if contig == "c2": continue                             # S8: c1 and c2 are as large as each other, and c1 is the first by name
+    if hap in ("S1", "S5", "S6", "S7", "S8"): home(6000, 9000)
+    if hap == "S2": home(8500, 9000); home(6000, 8000)      # c2 has chrA 15500-16000
+    if hap == "S3": home(6000, 7000); home(7300, 9000)      # c1 7000-7300 is aligned already
+    if hap != "S4": home(15000, 18000)                      # S4: its reverse-strand line is not on the reference
+for hap in ("T1", "T2", "T3", "T4", "T5", "T6"):
+    c1 = tA + rc(tX) + rc(tM) + tB
+    q = "id=%s|c1" % hap
+    fasta[hap] = [(q, c1)]
+    paf.append(line(q, c1, 0, 4000, "+", "w1", 0, 4000))
+    paf.append(line(q, c1, 4000, 5500, "+", "w2", 0, 1500))
+    paf.append(line(q, c1, 5500, 9500, "-", "w3", 0, 4000))
+    paf.append(line(q, c1, 9500, 13500, "+", "w6", 0, 4000))
+    expect.append(line(q, c1, 4000, 5500, "-", "w4", 0, 1500))
+open("rh.paf", "w").write("\n".join(paf) + "\n")
+open("rh.expect", "w").write("\n".join(expect) + "\n")
+with open("rh.seqfile", "w") as seqfile, open("rh.gz.seqfile", "w") as gz_seqfile:
+    seqfile.write("((S1,S2),S3,S4,S5,S6,S7,S8,T1,T2,T3,T4,T5,T6);\n")
+    for hap, records in fasta.items():
+        seqfile.write("%s\trh.%s.fa\n" % (hap, hap))
+        gz_seqfile.write("%s file://%s/rh.%s.fa.gz\n" % (hap, os.getcwd(), hap))
+        with open("rh.%s.fa" % hap, "w") as fa:
+            for name, s in records: fa.write(">%s and a description\n" % name + "".join(s[i:i + 70] + "\n" for i in range(0, len(s), 70)))
+        with gzip.open("rh.%s.fa.gz" % hap, "wt") as fa:
+            for name, s in records: fa.write(">%s\n%s\n" % (name.split("|")[1], s))
+EOF
+gzip -c rh.gfa > rh.gfa.gz
+R="--divergent --rehome -r REF -t g|"
+
+paf-unalign rh.paf --rehome -G rh.gfa -S rh.seqfile -M minimap2 > /dev/null 2> rh.err
+is "$?,$(grep -c 'needs it' rh.err)" "1,1" "--rehome needs --divergent"
+paf-unalign rh.paf --divergent --graph rh.gfa > /dev/null 2> rh.err
+is "$?,$(grep -c 'graph is an option of --rehome' rh.err)" "1,1" "and its options need it"
+paf-unalign rh.paf $R -S rh.seqfile -M minimap2 > /dev/null 2> rh.err
+is "$?,$(grep -c 'needs --graph, --seqfile and --minimap2' rh.err)" "1,1" "the graph, the sequences and minimap2 have to be given"
+paf-unalign rh.paf $R -G rh.gfa -S rh.seqfile -M ./no-such-minimap2 > rh.out 2> rh.err
+is "$?,$(grep -c 'cannot run ./no-such-minimap2' rh.err),$(cat rh.out | wc -l),$(ls -d paf-unalign.?????? 2> /dev/null | wc -l)" "1,1,0,0" "a minimap2 that does not run is an error, before anything is written"
+
+if [ -n "$MM2" ]; then
+    paf-unalign rh.paf --divergent -r REF -t 'g|' > rh.div 2> /dev/null
+    N=$(cat rh.div | wc -l)
+    paf-unalign rh.paf $R -G rh.gfa -S rh.seqfile -M "$MM2" --rehome-log rh.log > rh.out 2> rh.err
+    is $? 0 "runs"
+    head -n $N rh.out | cmp - rh.div
+    is $? 0 "the lines of the divergent step come first, as it writes them"
+    tail -n +$((N + 1)) rh.out > rh.new
+    diff <(grep 'id=S1|' rh.new) <(grep 'id=S1|' rh.expect)
+    is $? 0 "a stretch is re-homed on the other strand, as the continuation of the line beside it: a line per rank-0 segment"
+    diff <(grep 'id=S2|' rh.new) <(grep 'id=S2|' rh.expect)
+    is $? 0 "what the haplotype already covers of the target is left to the line that has it"
+    diff <(grep 'id=S3|' rh.new) <(grep 'id=S3|' rh.expect)
+    is $? 0 "and what the contig already has aligned of the query is left out"
+    is "$(grep -c 'id=S4|' rh.new)" 0 "a stretch with no line of the other strand on the reference stays un-aligned"
+    diff <(grep 'id=S5|' rh.new) <(grep 'id=S5|' rh.expect)
+    is $? 0 "the mismatches of a new line are in its cigar"
+    diff <(grep 'id=S6|' rh.new) <(grep 'id=S6|' rh.expect)
+    is "$?,$(grep -c 'g|t[245]' rh.new)" "0,3" "a stretch is mapped to the reference contig that its contig's lines are on"
+    diff <(grep 'id=S7|' rh.new) <(grep 'id=S7|' rh.expect)
+    is "$?,$(grep -P '^id=S7\|c1\t\+\t6000\t' rh.log | cut -f 9,10,17)" "$(printf '0,id=REF|chrA,id=REF|chrC\t1\t2')" "and to each of them when they are on two, for the one it has a home on"
+    diff <(grep 'id=S8|' rh.new) <(grep 'id=S8|' rh.expect)
+    is "$?,$(grep -c 'id=S8|c2' rh.new)" "0,0" "of two stretches as large as each other that want one target, the first by contig name has it"
+    diff rh.new rh.expect
+    is $? 0 "the new lines come in the order of their stretches"
+    is "$(grep -P '^id=S2\|c1\t\+\t6000\t' rh.log)" "$(printf 'id=S2|c1\t+\t6000\t9000\t0\t0\t3000\t0.0500\tid=REF|chrA\t1\t0\t3000\t3000\t0.0000\t2500\t0.0000\t3')" "a stretch is logged with what became of it"
+    is "$(grep -P '^id=S4\|c1\t\+\t6000\t' rh.log | cut -f 9-)" "$(printf '*\t0\t-1\t0\t0\t0.0000\t0\t0.0000\t0')" "and one that was not mapped"
+    is "$(grep -c '22 stretches with such a line of the other strand within 100000 bp mapped to 3 reference contigs' rh.err),$(grep -c 're-homed 50200 aligned bp .* of 20 stretches as 29 lines' rh.err)" "1,1" "the step says what it did"
+    is "$(ls -d paf-unalign.?????? 2> /dev/null | wc -l)" 0 "and removes the files it gave minimap2"
+
+    # gzipped inputs, FASTA records named without their haplotype, a seqfile of file:// paths, and more threads
+    paf-unalign rh.paf $R -G rh.gfa.gz -S rh.gz.seqfile -M "$MM2" -j 3 2> /dev/null | cmp - rh.out
+    is $? 0 "the graph and the FASTA files can be gzipped, and a record named as its contig without the haplotype"
+
+    # the thresholds
+    paf-unalign rh.paf $R -G rh.gfa -S rh.seqfile -M "$MM2" --rehome-max-ratio 0.2 2> /dev/null | tail -n +$((N + 1)) > rh.new
+    is "$(grep -c 'id=S5|' rh.new),$(cat rh.new | wc -l)" "1,27" "a hit at more than --rehome-max-ratio of the stretch's mismatch rate is not good enough"
+    paf-unalign rh.paf $R -G rh.gfa -S rh.seqfile -M "$MM2" --rehome-min-gain 0.04 2> /dev/null | tail -n +$((N + 1)) > rh.new
+    is "$(grep -c 'id=S5|' rh.new),$(cat rh.new | wc -l)" "3,29" "nor one less than --rehome-min-gain under it"
+    paf-unalign rh.paf $R -G rh.gfa -S rh.seqfile -M "$MM2" --rehome-min-matches 6001 2> /dev/null | cmp - rh.div
+    is $? 0 "a line of the other strand needs --rehome-min-matches to be continued"
+    paf-unalign rh.paf $R -G rh.gfa -S rh.seqfile -M "$MM2" --rehome-min-piece 501 2> /dev/null | tail -n +$((N + 1)) > rh.new
+    is "$(grep -c 'id=S2|' rh.new),$(cat rh.new | wc -l)" "3,28" "a piece under --rehome-min-piece is not written"
+
+    # what becomes of a stretch is its own business.  With --rehome-tolerance 1500 the stretch of each of T1 to T6 has two
+    # hits that are as good as each other, and minimap2 writes them in an order that goes by the name it is given for the
+    # query; S8's two contigs want the same targets
+    Y="--rehome-tolerance 1500"
+    grep -P '^id=(REF|T\d)\|' rh.paf > rh.t.paf
+    grep '^T' rh.seqfile > rh.t.seqfile
+    paf-unalign rh.t.paf $R $Y -G rh.gfa -S rh.t.seqfile -M "$MM2" 2> /dev/null | grep -P '\t-\tg\|w[45]\t' > rh.t.new
+    is "$(cat rh.t.new | wc -l),$(grep -c 'g|w4' rh.t.new)" "6,6" "of two hits as good as each other the first by reference position is taken"
+    paf-unalign rh.paf $R $Y -G rh.gfa -S rh.seqfile -M "$MM2" -j 1 > rh.all 2> /dev/null
+    tail -n +$((N + 1)) rh.all | grep 'id=T' | cmp - rh.t.new
+    is $? 0 "a stretch is re-homed alone as it is with other haplotypes before it in the PAF and in the seqfile"
+    tac rh.paf > rh.rev.paf
+    tac rh.seqfile > rh.rev.seqfile
+    grep -vP '^S\ts\d' rh.gfa > rh.rev.gfa
+    grep -P '^S\ts\d' rh.gfa | tac >> rh.rev.gfa
+    paf-unalign rh.rev.paf $R $Y -G rh.rev.gfa -S rh.rev.seqfile -M "$MM2" 2> /dev/null | tail -n +$((N + 1)) | cmp - <(tail -n +$((N + 1)) rh.all)
+    is $? 0 "the new lines, and their order, do not go by the order of the lines of the PAF, the seqfile or the graph"
+    paf-unalign rh.paf $R $Y -G rh.gfa -S rh.seqfile -M "$MM2" -j 4 2> /dev/null | cmp - rh.all
+    is $? 0 "nor by the threads"
+
+    # all three steps: S2's c2 has part of R2 at no mismatch, so the one-to-one step cuts it out of c1's arm first
+    paf-unalign rh.paf --one-to-one $R -G rh.gfa -S rh.seqfile -M "$MM2" --rehome-log rh.three.log > rh.three 2> rh.err
+    is $? 0 "the three steps run"
+    paf-unalign rh.paf --one-to-one -r REF -t 'g|' > rh.mid 2> /dev/null
+    paf-unalign rh.mid $R -G rh.gfa -S rh.seqfile -M "$MM2" --rehome-log rh.two.log 2> /dev/null | cmp - rh.three && cmp rh.two.log rh.three.log
+    is $? 0 "and are the one-to-one step and then the other two"
+
+    # sequences that are not the PAF's
+    grep -v S3 rh.seqfile > rh.short.seqfile
+    paf-unalign rh.paf $R -G rh.gfa -S rh.short.seqfile -M "$MM2" > rh.new 2> rh.err
+    is "$?,$(grep -c 'has no FASTA file for id=S3' rh.err),$(ls -d paf-unalign.?????? 2> /dev/null | wc -l)" "1,1,0" "a haplotype with no FASTA file is an error"
+    sed 's/rh.S3.fa/rh.S1.fa/' rh.seqfile > rh.short.seqfile
+    paf-unalign rh.paf $R -G rh.gfa -S rh.short.seqfile -M "$MM2" > rh.new 2> rh.err
+    is "$?,$(grep -c 'no sequence for id=S3|c1' rh.err)" "1,1" "as is a FASTA file without the contig"
+    # a graph with no segment over the first 6 kb of chrA: the reference contig is N there, and the rest is where it was
+    grep -vP '^S\ts1\t' rh.gfa > rh.other.gfa
+    paf-unalign rh.paf $R -G rh.other.gfa -S rh.seqfile -M "$MM2" 2> rh.err | cmp - rh.out
+    is "$?,$(grep -c '6000 bp of them under no segment' rh.err)" "0,1" "a reference contig can have stretches that no segment covers"
+    awk 'BEGIN{FS=OFS="\t"} $2 == "s4" {$3 = substr($3, 1, 1100)} {print}' rh.gfa > rh.other.gfa
+    paf-unalign rh.paf $R -G rh.other.gfa -S rh.seqfile -M "$MM2" > rh.new 2> rh.err
+    is "$?,$(grep -c 'segment s4 is 1100 bases in --graph' rh.err)" "1,1" "and a graph whose segments are not the targets"
+fi
+
 rm -f o2o.paf o2o.out o2o.err o2o.log o2o.expect
 rm -f ud.paf ud1.paf ud.out ud.err ud.log ud.expect ud.mid ud.two ud.count both.o2o.log both.div.log step.o2o.log step.div.log
+rm -f rh.gfa rh.gfa.gz rh.other.gfa rh.paf rh.expect rh.seqfile rh.gz.seqfile rh.short.seqfile rh.[ST]?.fa rh.[ST]?.fa.gz
+rm -f rh.out rh.err rh.div rh.new rh.log rh.mid rh.three rh.three.log rh.two.log
+rm -f rh.t.paf rh.t.seqfile rh.t.new rh.all rh.rev.paf rh.rev.seqfile rh.rev.gfa
