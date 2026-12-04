@@ -11,7 +11,7 @@ if [ -n "$MM2" ] && ! "$MM2" --version > /dev/null 2>&1; then
     MM2=
 fi
 if [ -n "$MM2" ]; then
-    plan tests 81
+    plan tests 82
 else
     plan tests 51
     diag "no minimap2 (on PATH or in MINIMAP2): the tests of --rehome that map are left out"
@@ -468,6 +468,8 @@ if [ -n "$MM2" ]; then
     is "$(grep -P '^id=S2\|c1\t\+\t6000\t' rh.log)" "$(printf 'id=S2|c1\t+\t6000\t9000\t0\t0\t3000\t0.0500\tid=REF|chrA\t1\t0\t3000\t3000\t0.0000\t2500\t0.0000\t3')" "a stretch is logged with what became of it"
     is "$(grep -P '^id=S4\|c1\t\+\t6000\t' rh.log | cut -f 9-)" "$(printf '*\t0\t-1\t0\t0\t0.0000\t0\t0.0000\t0')" "and one that was not mapped"
     is "$(grep -c '22 stretches with such a line of the other strand within 100000 bp mapped to 3 reference contigs' rh.err),$(grep -c 're-homed 50200 aligned bp .* of 20 stretches as 29 lines' rh.err)" "1,1" "the step says what it did"
+    # 63000 - 50200 is 12800, but 300 bp of the query was aligned already: what stays un-aligned is counted in the query
+    is "$(grep -c "12500 of the stretches' 63000 query bp stay un-aligned" rh.err)" 1 "and what of the stretches no line covers"
     is "$(ls -d paf-unalign.?????? 2> /dev/null | wc -l)" 0 "and removes the files it gave minimap2"
 
     # gzipped inputs, FASTA records named without their haplotype, a seqfile of file:// paths, and more threads

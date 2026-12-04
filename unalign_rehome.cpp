@@ -1409,6 +1409,26 @@ void Rehome::Impl::rehome(ostream& out) {
         rehomed_x += st.out_x;
         rehomed_stretches += st.out > 0;
     }
+    /* the query bp of the stretches, and what of it no line covers now.  Counted in the query, as a new line's aligned bp
+       are not the cut line's: it can align what the cut one had as insertions.  Stretches of a contig can overlap */
+    int64_t stretch_bp = 0, left_bp = 0;
+    {
+        vector<vector<Interval>> spans(contigs.size());
+        for (const Stretch& st : stretches) {
+            spans[st.contig].push_back(make_pair(st.a, st.b));
+        }
+        vector<Interval> left;
+        for (size_t c = 0; c < contigs.size(); ++c) {
+            merge(spans[c]);
+            for (const Interval& span : spans[c]) {
+                stretch_bp += span.second - span.first;
+                subtract(span.first, span.second, contigs[c].covered, left);
+                for (const Interval& piece : left) {
+                    left_bp += piece.second - piece.first;
+                }
+            }
+        }
+    }
     if (!P.log_path.empty()) {
         ofstream log(P.log_path);
         if (!log) {
@@ -1444,7 +1464,7 @@ void Rehome::Impl::rehome(ostream& out) {
          << P.min_piece << " aligned bases" << endl
          << "[paf-unalign rehome]: re-homed " << rehomed << " aligned bp (mismatch rate "
          << fixed4((double)rehomed_x / (double)max((int64_t)1, rehomed)) << ") of " << rehomed_stretches << " stretches as " << new_lines.size()
-         << " lines, each checked against the sequences; " << aligned_in - rehomed << " aligned bp of the stretches stay un-aligned" << endl;
+         << " lines, each checked against the sequences; " << left_bp << " of the stretches' " << stretch_bp << " query bp stay un-aligned" << endl;
 }
 
 void Rehome::finish(ostream& out) {
