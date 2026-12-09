@@ -30,6 +30,7 @@ make test
 * [paf2lastz](#paf2lastz)
 * [mzgaf2paf](#mzgaf2paf)
 * [rgfa-split](#rgfa-split)
+* [rgfa-bin](#rgfa-bin)
 * [rgfa2paf](#rgfa2paf)
 * pafcoverage (for debugging only)
 * [pafmask](#pafmask)
@@ -291,6 +292,12 @@ Use [rGFA tags](https://github.com/lh3/gfatools/blob/master/doc/rGFA.md) to assi
 3. Assign each query contig to the reference contig to which it most aligns
 
 Filters are provided to only assign contigs if they pass specificity and uniqueness filters (and label as "ambiguous" if they don't).  See `rgfa-split -h` for a full list of options. 
+
+### rgfa-bin
+
+Assign query contigs to reference contigs by k-mers, without aligning them, so that only the contigs it cannot place need to be aligned and passed to `rgfa-split`.  The 31-mers of the reference are sampled by hash (1 in 16), and those found exactly once in the whole reference are kept.  Each query contig is then scored by how many of its sampled k-mers are on each reference contig.
+
+A contig is assigned when the fraction of its sampled k-mers on the best reference contig passes the same coverage (`-n`/`-T`) and uniqueness (`-Q`) tests that `rgfa-split` applies to aligned bases, and at least 20 of them (`-m`) are on it.  The rest are left for alignment: their names are listed with `-u`, and `-U` writes them, with their sequences, to a fasta.  K-mers that are repeated in the reference, or shared by two reference contigs, are not counted, so repeat arrays and sequence homologous to several reference contigs (the acrocentric short arms, say) are left for alignment.  The assigned contigs are written as `rgfa-split` writes them, to `<PREFIX><contig>.fa_contigs` (`-b`), and each decision is logged (`-L`) in `rgfa-split`'s format.  The output does not depend on the number of threads (`-t`).  See `rgfa-bin -h` for a full list of options.
 
 ### rgfa2paf
 
