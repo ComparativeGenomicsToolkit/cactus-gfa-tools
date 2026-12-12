@@ -1,8 +1,12 @@
 #include "rgfa-bin.hpp"
 
 #include <omp.h>
-#include <parallel/algorithm>
 #include <algorithm>
+// libstdc++'s parallel mode, for the sort of every k-mer.  Other standard libraries (libc++ on
+// Mac) have none, and sort serially
+#ifdef __GLIBCXX__
+#include <parallel/algorithm>
+#endif
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -10,6 +14,7 @@
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/wait.h>
@@ -111,9 +116,26 @@ public:
         if (pread(fd, magic, 2, 0) == 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
             close(fd);
             int p[2];
+#ifdef __linux__
             if (pipe2(p, O_CLOEXEC) != 0) {
                 throw runtime_error(string("pipe: ") + strerror(errno));
             }
+#else
+            // without pipe2() (Mac) the ends can only be marked close-on-exec once the pipe exists.
+            // The pipe and the spawn below are made under one lock, so no other reader's spawn
+            // can come between and inherit the ends unmarked
+            static mutex spawn_mutex;
+            lock_guard<mutex> spawn_lock(spawn_mutex);
+            if (pipe(p) != 0) {
+                throw runtime_error(string("pipe: ") + strerror(errno));
+            }
+            if (fcntl(p[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(p[1], F_SETFD, FD_CLOEXEC) != 0) {
+                int err = errno;
+                close(p[0]);
+                close(p[1]);
+                throw runtime_error(string("pipe: ") + strerror(err));
+            }
+#endif
             posix_spawn_file_actions_t actions;
             posix_spawn_file_actions_init(&actions);
             posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
@@ -301,7 +323,11 @@ KmerIndex::KmerIndex(const string& fasta_path, int k, uint64_t sample, int threa
         vector<pair<uint64_t, int32_t>>().swap(v);
     }
     // the parallel sort gives the same order as std::sort: the pairs are totally ordered
+#ifdef __GLIBCXX__
     __gnu_parallel::sort(all.begin(), all.end());
+#else
+    std::sort(all.begin(), all.end());
+#endif
     for (size_t i = 0; i < all.size();) {
         size_t j = i + 1;
         bool shared = false;
